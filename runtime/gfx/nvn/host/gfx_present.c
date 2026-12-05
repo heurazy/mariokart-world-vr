@@ -30,6 +30,7 @@
 #include "plugin.h"
 #include "ui/menu/menu.h"
 #include "vk.h"
+#include "vr.h"
 #include "platform/platform.h"
 
 #define FRAMES (2 * VK_FG_MAX)   // slots made: frame generation blits VK_FG_MAX at once, and reusing a slot waits for
@@ -1045,6 +1046,8 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
     }
     vk_crumb_end(cb, VK_CRUMB_OP, crumb);
+    // VR: the same picture into its OpenXR swapchain image (runtime/vr/vr_present.c), released once submitted below
+    if (src) vr_present_record(cb, src, general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fmt, cx, cy, cw, ch);
     uint32_t tail = vk_crumb_op(cb, "present: overlay and hand-off to the display", g_sc_ext.width, g_sc_ext.height);
     // last: the image's layout, and the stage and access of its last write, as each step leaves it
     VkImageLayout last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -1123,16 +1126,18 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
 
     VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
                                   .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT};
-    VkSemaphoreSubmitInfo sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_render_done[idx],
-                                 .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    VkSemaphoreSubmitInfo sig[2] = {{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_render_done[idx],
+                                      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
+    uint32_t nsig = 1 + (uint32_t)vr_present_signal(&sig[1]);   // VR: its copy on the session's own queue waits for this
     VkCommandBufferSubmitInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &wait,
-                        .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = 1,
-                        .pSignalSemaphoreInfos = &sig};
+                        .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = nsig,
+                        .pSignalSemaphoreInfos = sig};
     VkQueue bq = g_blit_q ? g_blit_q : c->gfx_queue;
     vk_queue_lock();
     r = vkQueueSubmit2(bq, 1, &si, g_fence[slot]);
     vk_queue_unlock();
+    vr_present_submitted(r == VK_SUCCESS);
     if (r == VK_SUCCESS) {
         g_flip_on[g_flip_n] = bq;
         g_flip_q[g_flip_n++] = idx;   // (at most g_ahead: flushed above)

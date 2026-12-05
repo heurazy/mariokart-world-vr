@@ -285,8 +285,11 @@ def main() -> None:
     if args.target in llvm_clang.PINS:
         # the game code's chunks ~30 % faster than on zig's LLVM (tools/prepare/fastcc.py)
         (setup / "clang").mkdir(exist_ok=True)
-        cl = llvm_clang.clang(args.target)
-        shutil.copy2(cl, setup / "clang" / cl.name)
+        try:
+            cl = llvm_clang.clang(args.target)
+            shutil.copy2(cl, setup / "clang" / cl.name)
+        except FileNotFoundError as e:  # no 7-Zip on this Windows host: the setup compiles with zig instead (fastcc.py)
+            print(f"dist: no LLVM clang for setup/clang ({e}); the setup will compile with zig")
     glslc = setup / "glslc"
     shutil.rmtree(glslc, ignore_errors=True)
     for name in ("shaderc", "glslang", "spirv-tools", "spirv-cross", "libstdcxx", "libgcc", "vc14_runtime"):

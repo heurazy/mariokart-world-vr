@@ -9,6 +9,7 @@
 // code reaches it with one adrp, as MacNativeGames' data page after main (games/totk/runtime/game_patches.c). Its
 // layout belongs to the sets that use it.
 // Probe modes never call rt_patches_init: every set stays off.
+#include "vr.h"
 #include "cfg.h"
 #include "platform/platform.h"
 #include <math.h>
@@ -304,6 +305,24 @@ static void host_camera_fov(Cpu *c) {
         angle = aspect_fov_angle(angle, aspect_scale);
         c->v[0] = 0;
         memcpy(&c->v[0], &angle, sizeof angle);
+    }
+    // VR (runtime/vr/vr_cam.c): the game culls with this camera while the headset draws from the eye, which turns with
+    // the head; a wider race camera keeps the world there when the head turns (MKW_VR_GAME_FOV)
+    float vr_angle = vr_game_fov(angle);
+    if (vr_angle != angle) {
+        angle = vr_angle;
+        c->v[0] = 0;
+        memcpy(&c->v[0], &angle, sizeof angle);
+    }
+    // VR: the head on the race camera itself (runtime/vr/vr_cam.c vr_cam_cpu_view). 1.8.0 and 1.9.0: the camera set
+    // x19, the player x23; its entry ([x19+0x90], 0x90 bytes each, [x19+0x88] of them) got its 3x4 view at +8 just
+    // above (main+0x8944c..0x89460, from the player camera's +0x550), before the FOV, projection and frustum
+    if (rt_version()->fov_entry_x == 20 && c->x[23] == 0) {
+        uint32_t cnt = *(uint32_t *)(uintptr_t)(c->x[19] + 0x88);
+        uint64_t base = *(uint64_t *)(uintptr_t)(c->x[19] + 0x90);
+        // the player camera's own view: [x21+0x90] + player * 0x900 + 0x550, where the entry's came from
+        uint64_t cams = c->x[21] ? *(uint64_t *)(uintptr_t)(c->x[21] + 0x90) : 0;
+        if (cnt && base) vr_cam_cpu_view((float *)(uintptr_t)(base + 8), cams ? (float *)(uintptr_t)(cams + 0x550) : NULL, a);
     }
     // Emulate the replaced fmul s8, s0, s13 (s14 on 1.8.0), including scalar upper-lane clearing.
     half *= angle;
@@ -1209,8 +1228,8 @@ static void aspect_set(const RtGame *g) {
     gfx_aspect_set(aspect_out);
     for (int i = 0; i < g->npatch_sets; i++) {
         if (!strcmp(g->patch_sets[i].name, "aspect")) g->patch_on[i] = aspect_out != 0;
-        if (!strcmp(g->patch_sets[i].name, "vertplus"))
-            g->patch_on[i] = aspect_out > 0 && aspect_scale < 1;
+        if (!strcmp(g->patch_sets[i].name, "vertplus"))   // also the VR race FOV (host_camera_fov)
+            g->patch_on[i] = (aspect_out > 0 && aspect_scale < 1) || vr_wanted();
         if (!strcmp(g->patch_sets[i].name, "display")) g->patch_on[i] = aspect_out != 0;   // 1.8.0's table only
     }
     if (aspect_out) rt_log("patches: camera aspect %.3f, x%.3f over 16:9 (MKW_ASPECT %s)", aspect_out, aspect_scale,

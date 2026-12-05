@@ -12,6 +12,7 @@
 #include <string.h>
 #include <SDL3/SDL.h>
 
+#include "vr.h"
 #include "cfg.h"
 #include "dsu.h"
 #include "hacks.h"
@@ -950,6 +951,7 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
         if (kb && !pad_moved) plat_xchg32(&last_device, INPUT_DEVICE_KEYBOARD);
         else if (pad_moved && !kb) plat_xchg32(&last_device, INPUT_DEVICE_PAD);
     }
+    vr_input_merge(&b, sl, sr);   // VR: the headset's controllers (runtime/vr/vr_input.c)
     script_apply(&b, sl, sr, 0);
     skip_input(&b);
     rec_apply(b, sl, sr);

@@ -762,3 +762,22 @@ void vk_usnap_shutdown(void) {
     free_arenas = NULL;
     plat_mutex_unlock(&free_lock);
 }
+
+// VR (runtime/vr/vr_cam.c): where the snapshot copy a binding of [addr, addr+n) resolves to lives, so the scene
+// camera can be rewritten for the frame's eye before the GPU reads it. *map: the write-combined arena bytes the GPU
+// reads (write them, read them sparingly); *host: the cached host copy when this submission keeps one (else NULL);
+// *serial: the submission's snapshot number (U.gen), the same for every binding of one submission. 0 when the
+// binding reads guest memory instead.
+int vk_usnap_bytes(uint64_t addr, uint64_t n, uint64_t align, uint8_t **map, uint8_t **host, uint64_t *serial) {
+    VkDescriptorBufferInfo bi;
+    if (!vk_usnap_find(addr, n, align, &bi)) return 0;
+    if (U.arena && bi.buffer == U.arena->buf) {
+        *map = U.arena->map + bi.offset;
+        *host = U.host_on && U.host ? U.host + bi.offset : NULL;
+    } else if (H.arena && bi.buffer == H.arena->buf) {
+        *map = H.arena->map + bi.offset;
+        *host = NULL;
+    } else return 0;
+    *serial = U.gen;
+    return 1;
+}

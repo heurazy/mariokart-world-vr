@@ -53,6 +53,7 @@
 #include "nvn_api.h"
 #include "platform/platform.h"
 #include "version.h"
+#include "vr.h"
 
 #define MAIN_BASE 0x7000000000ull
 #define MAIN_SPAN 0x10000000ull
@@ -125,7 +126,9 @@ void seqwatch_init(void) {
     // MKW_QUICK_RACE's presses wait for phases (input.c): the watch goes on for it and off where it arrives
     const char *on = cfg_get("MKW_SEQ_WATCH"), *quick = cfg_value("MKW_QUICK_RACE");
     int quick_on = strcmp(quick, "off") != 0;
-    if ((!on || !*on || *on == '0') && !quick_on) return;
+    // VR: the main menu's phases (seqwatch_main_menu) level its camera (vr_cam.c MKW_VR_MENU_COMFORT)
+    int vr_on = vr_wanted() && rt_knob("VR_MENU_COMFORT", "1");
+    if ((!on || !*on || *on == '0') && !quick_on && !vr_on) return;
     // Each version's own table: another's offsets would watch unrelated code (1.8.0 had none, so MKW_SEQ_EXIT
     // never ended its runs; 13/11/2026)
     // The setup writes it into the game folder (tools/prepare/seqnodes.py); a source checkout's build/ has
@@ -314,6 +317,18 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
     if (on) last_update[k] = fr;
     if (active[k] == on) return;
     set_active(k, on, fr, slot == SLOT_UPDATE ? " (update)" : "");
+}
+
+// The title or the main menu is up (its phases active), for VR: -1 when the watch is off.
+int seqwatch_main_menu(void) {
+    static int k[4] = {-2};
+    static const char *const names[4] = {"WaitTitleDemoCounter", "TitleWait", "TitleMenuMain", "FreerunPauseMenu"};
+    if (!seq_on || !nnodes) return -1;
+    if (k[0] == -2)
+        for (int i = 0; i < 4; i++) k[i] = node_index(names[i]);
+    for (int i = 0; i < 4; i++)
+        if (k[i] >= 0 && active[k[i]]) return 1;
+    return 0;
 }
 
 int64_t seqwatch_since_us(void) {

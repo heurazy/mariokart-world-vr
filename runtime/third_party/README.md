@@ -8,3 +8,4 @@
 | `stb/` | `stb_image.h` v2.30 from [stb](https://github.com/nothings/stb) @ 048d2aa5 (MIT or public domain, its license at the end of the file), unchanged: decodes the GameBanana preview pictures (JPEG, PNG) of the Mods page (`ui/launcher/mods_browse.cpp`) |
 | `bc7enc/` | `bc7enc.cpp` from [bc7enc_rdo](https://github.com/richgel999/bc7enc_rdo) @ b9438627 (MIT), unchanged; `bc7enc_c.cpp` calls it from C (`vk_texpre.c`) |
 | `ffx_sdk/` | The API headers of AMD's FidelityFX SDK 2.4.0 (MIT, its `LICENSE.txt` beside them), unchanged: FSR 3.1 upscaling and frame generation through AMD's DLLs (`gfx/vk/exec/vk_tmp_ffx.cpp`) |
+| `openxr/` | `openxr.h`, `openxr_platform.h` and `openxr_platform_defines.h` of the [OpenXR SDK](https://github.com/KhronosGroup/OpenXR-SDK-Source) release-1.1.65 (Apache-2.0 OR MIT), unchanged: the VR module (`vr/`) loads `openxr_loader.dll` / `libopenxr_loader.so.1` at run time |

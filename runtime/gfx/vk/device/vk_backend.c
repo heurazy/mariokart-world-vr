@@ -31,6 +31,7 @@
 #include "vk_reflex_frame.h"
 #include "vk_temporal.h"
 #include "vk.h"
+#include "vr.h"
 #include "vk_exec.h"
 #include "platform/platform.h"
 
@@ -257,6 +258,7 @@ static void present_main(void *arg) {
         int fw = 0, fh = 0;
         uint64_t step = 0;
         vk_fg_game_frame = j.frame;   // DLSS-G and FSR 3.1 take that frame's depth and motion (vk_temporal.c)
+        vr_present_begin(j.frame);    // VR: the picture below goes to that frame's eye (runtime/vr/vr_present.c)
         vk_fg_src_format = j.format;
         uint64_t b0 = kern_now_ns();
         int nf = vk_fg_frame(j.image, j.w, j.h, j.has_crop ? j.crop : NULL, j.at, fo, &fw, &fh, &step);
@@ -382,6 +384,7 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
     vk_spec_frame(frame);
     vk_exec_present_note(frame);   // before vk_exec_frame_log, which resets the frame's draw counts
     vk_tmp_present(frame);         // the temporal upscalers' frame boundary (vk_temporal.c)
+    vr_frame_seal(frame);          // VR: the eye and pose this frame was drawn with (runtime/vr/vr_cam.c)
     // the picture's size is the crop's: 1.8.0's output texture holds 1/0.65 of the lines (patches.c output_size) and
     // the present shows only the crop, so the texture's size retargeted DLSS into 5908x3324 for a 3840x2160 picture
     // (2.4 times its pixels, MKW_RESOLUTION 2160 on a 3200x1800 window, 29/11/2026)

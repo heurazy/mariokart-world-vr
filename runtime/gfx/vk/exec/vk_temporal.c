@@ -57,6 +57,7 @@
 #include "vk.h"
 #include "vk_draw_internal.h"
 #include "vk_exec.h"
+#include "vr.h"
 #include "vk_rec.h"
 #include "wheel.h"
 #include "vk_temporal.h"
@@ -719,8 +720,125 @@ unsigned vk_tmp_ffx_view;
 #define FSR_SPLIT 1
 #endif
 
+// VR: every other bound block that copies the camera (runtime/vr/vr_cam.c vr_cam_patch_any): lighting, shadows
+static void vr_patch_stages(VkExec *ex, int s0, int s1) {
+    extern void vr_cam_patch_any(uint64_t size, uint8_t *map, uint8_t *host, uint64_t serial);
+    static int off = -1;   // MKW_VR_NOCOPIES=1 (a test): the other copies are left as the game made them
+    if (off < 0) off = rt_knob("VR_NOCOPIES", "0");
+    if (off || !vr_active()) return;
+    uint64_t align = vk_ctx()->props.limits.minUniformBufferOffsetAlignment;
+    for (int st = s0; st <= s1; st++)
+        for (int i = 0; i < 18; i++) {
+            const p_bind_buf *u = &ex->ubo[st][i];
+            if (!u->addr || u->size < 48) continue;
+            uint64_t n = u->size > 0x1000 ? 0x1000 : u->size;
+            uint8_t *map, *host;
+            uint64_t serial;
+            if (vk_usnap_bytes(u->addr, n, align ? align : 256, &map, &host, &serial)) vr_cam_patch_any(n, map, host, serial);
+        }
+}
+
+// VR: the vertex blocks of a draw outside the scene's passes, for the 2D layouts' camera (vr_cam.c vr_ui_patch)
+static void vr_ui_stage(VkExec *ex) {
+    if (!vr_active() || scene_pass(ex)) return;
+    uint64_t align = vk_ctx()->props.limits.minUniformBufferOffsetAlignment;
+    for (int i = 0; i < 18; i++) {
+        const p_bind_buf *u = &ex->ubo[0][i];
+        if (!u->addr || u->size < 64) continue;
+        uint8_t *map, *host;
+        uint64_t serial;
+        if (vk_usnap_bytes(u->addr, 64, align ? align : 256, &map, &host, &serial)) vr_ui_patch(u->size, map, host, serial);
+    }
+}
+
+// MKW_VR_UISCAN (runtime/vr/vr_cam.c vr_ui_scan): where the 2D layouts' camera is bound
+static void vr_ui_scan_stages(VkExec *ex) {
+    extern int vr_ui_scan_on(void);
+    extern void vr_ui_scan(int stage, int slot, const float *b, uint64_t size, uint32_t w, uint32_t h, int scene, uint64_t draw);
+    if (!vr_ui_scan_on()) return;
+    static uint64_t draws;
+    draws++;
+    uint64_t align = vk_ctx()->props.limits.minUniformBufferOffsetAlignment;
+    for (int st = 0; st <= 1; st++)
+        for (int i = 0; i < 18; i++) {
+            const p_bind_buf *u = &ex->ubo[st][i];
+            if (!u->addr || u->size < 64) continue;
+            uint64_t n = u->size > 4096 ? 4096 : u->size;
+            uint8_t *map, *host;
+            uint64_t serial;
+            int snap = vk_usnap_bytes(u->addr, n, align ? align : 256, &map, &host, &serial);
+            static float buf[1024];
+            memcpy(buf, snap ? (host ? host : map) : (const uint8_t *)(uintptr_t)u->addr, n);
+            vr_ui_scan(st, i, buf, n, ex->pass_w, ex->pass_h, scene_pass(ex), draws);
+        }
+}
+
+// MKW_VR_CAMSCAN (runtime/vr/vr_cam.c vr_cam_scan): every uniform block of the given stages, searched for the camera
+static void vr_scan_stages(VkExec *ex, int s0, int s1) {
+    extern int vr_cam_scan_on(void);
+    extern void vr_cam_scan(int stage, int slot, const float *b, uint64_t size, uint32_t w, uint32_t h, int scene, int snap);
+    extern void vr_cam_scan_ref(const float *b);
+    if (!vr_cam_scan_on()) return;
+    uint64_t align = vk_ctx()->props.limits.minUniformBufferOffsetAlignment;
+    if (s0 == 0 && ex->ubo[0][1].size == CAM_BYTES && ex->ubo[0][1].addr && scene_pass(ex)) {
+        uint8_t *map, *host;
+        uint64_t serial;
+        static float cam[CAM_BYTES / 4];
+        int snap = vk_usnap_bytes(ex->ubo[0][1].addr, CAM_BYTES, align ? align : 256, &map, &host, &serial);
+        memcpy(cam, snap ? (host ? host : map) : (const uint8_t *)(uintptr_t)ex->ubo[0][1].addr, CAM_BYTES);
+        vr_cam_scan_ref(cam);
+    }
+    for (int st = s0; st <= s1; st++)
+        for (int i = 0; i < 18; i++) {
+            const p_bind_buf *u = &ex->ubo[st][i];
+            if (!u->addr || u->size < 48) continue;
+            uint64_t n = u->size > 4096 ? 4096 : u->size;
+            uint8_t *map, *host;
+            uint64_t serial;
+            int snap = vk_usnap_bytes(u->addr, n, align ? align : 256, &map, &host, &serial);
+            static float buf[1024];
+            memcpy(buf, snap ? (host ? host : map) : (const uint8_t *)(uintptr_t)u->addr, n);
+            vr_cam_scan(st, i, buf, n, ex->pass_w, ex->pass_h, scene_pass(ex), snap);
+        }
+}
+
 int vk_tmp_draw(VkExec *ex, const GfxShader *vs, const GfxShader *fs) {
     int jit = 0;
+    if (vs && vr_active()) {   // VR: the scene camera rewritten for this frame's eye (runtime/vr/vr_cam.c)
+        // the blocks are read from the snapshot's host copy (cached memory) from the next submission on: thousands of
+        // reads a frame from the arena (write-combined, uncached) cost the replay ~80 ms a frame in the headset
+        vk_usnap_host_wanted = 1;
+        const p_bind_buf *u = &ex->ubo[0][1];
+        if (u->size == CAM_BYTES && u->addr && scene_pass(ex)) {
+            uint8_t *map, *host;
+            uint64_t serial;
+            uint64_t align = vk_ctx()->props.limits.minUniformBufferOffsetAlignment;
+            if (vk_usnap_bytes(u->addr, CAM_BYTES, align ? align : 256, &map, &host, &serial))
+                vr_cam_patch(u->addr, CAM_BYTES, ex->pass_w, ex->pass_h, map, host, serial);
+            else {
+                extern void vr_cam_missed(void);
+                vr_cam_missed();
+            }
+        }
+        // the effects' own view (nn::vfx2's ViewParam, 0x250 bytes, at another vertex binding): the same eye
+        if (scene_pass(ex)) {
+            extern void vr_cam_patch_fx(uint64_t size, uint32_t pass_w, uint32_t pass_h, uint8_t *map, uint8_t *host,
+                                        uint64_t serial);
+            uint64_t align = vk_ctx()->props.limits.minUniformBufferOffsetAlignment;
+            for (int i = 0; i < 18; i++) {
+                const p_bind_buf *f = &ex->ubo[0][i];
+                if (i == 1 || !f->addr || f->size < 0x250 || f->size > 0x300) continue;
+                uint8_t *map, *host;
+                uint64_t serial;
+                if (vk_usnap_bytes(f->addr, 0x250, align ? align : 256, &map, &host, &serial))
+                    vr_cam_patch_fx(f->size, ex->pass_w, ex->pass_h, map, host, serial);
+            }
+        }
+        vr_patch_stages(ex, 0, 4);
+    }
+    if (vs) vr_ui_stage(ex);
+    if (vs) vr_scan_stages(ex, 0, 4);   // after the rewrite: what is left of the game camera
+    if (vs) vr_ui_scan_stages(ex);
     if (vs && wheel_feel_wanted()) {   // a racing wheel's road feel (input/kart_feel.c): each scene camera's inverse view
         // the submission's own copy from the next one on: guest memory may already hold the next frame's camera, and a
         // matrix of two frames reads as a hit or a camera cut (review of #966)
@@ -837,6 +955,8 @@ static int plain_scale_view(VkExec *ex, const Img *in, const Img *out, unsigned 
 static int plain_scale(VkExec *ex, const Img *in, const Img *out) { return plain_scale_view(ex, in, out, 0); }
 
 int vk_tmp_dispatch(VkExec *ex, const GfxShader *cs) {
+    vr_patch_stages(ex, NVN_STAGE_CS, NVN_STAGE_CS);
+    vr_scan_stages(ex, NVN_STAGE_CS, NVN_STAGE_CS);
     if (!T.smaa_out) return 0;
     // the game's upscale: the first dispatch after the SMAA blend that reads the blend's output (tex slot 0) and writes
     // a larger image (img slot 1). Its program changes with the ratio (5d920a71d444c084 at 1.25x, cc1d4db34f244182 at

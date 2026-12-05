@@ -119,6 +119,26 @@ static const CfgRow rows[] = {
     S("MENU_TOUCHPAD", "input", "1", "0|1", LIVE),   // 0: the touchpad (DualShock 4, DualSense) leaves the menu alone (discussion #1039)
     S("KEYBOARD_MOUSE", "input", "1", "0|1", LIVE),   // the Controls row that turns the keyboard and mouse off for the game (#663)
     S("MOUSE_SENS", "input", "1", "0..10", LIVE),
+    // VR (runtime/vr, the Wiicompiled VR PLUS port): read at start
+    S("VR", "vr", "0", "0|1", RESTART),
+    S("VR_CONTROLS", "vr", "1", "0|1", RESTART),
+    S("VR_GAME_FOV", "vr", "0", "0..170", RESTART),   // the race camera's vertical FOV for the game's culling, 0 fitted to the headset
+    S("VR_CULL_MARGIN", "vr", "3", "0..45", RESTART),   // degrees added on each side of the headset's view for the game's culling
+    S("VR_IPD_SCALE", "vr", "100", "0..1000", RESTART),   // percent
+    S("VR_HUD_DISTANCE", "vr", "1.5", "0.3..20", RESTART),   // metres: the race HUD's plane in front of the head
+    S("VR_HUD_WIDTH", "vr", "1.5", "0.2..20", RESTART),      // metres: its width (16:9)
+    S("VR_STEREO_MENUS", "vr", "0", "0|1", RESTART),         // 1: menus with a 3D scene in stereo too (else the screen)
+    S("VR_POINTER", "vr", "1", "0|1", RESTART),              // the controllers point at the menu screen and touch it
+    S("VR_TOUCH_WIDTH", "vr", "1920", "1..8192", RESTART),   // the game's touch screen coordinates
+    S("VR_TOUCH_HEIGHT", "vr", "1080", "1..8192", RESTART),
+    S("VR_MODE", "vr", "stereo", "stereo|screen", RESTART),
+    S("VR_POSITION", "vr", "1", "0|1", RESTART),   // the head's position moves the camera
+    S("VR_INTEROP", "vr", "d3d11", "d3d11|vulkan", RESTART),   // the session's graphics API (runtime/vr/vr_d3d11.c)
+    S("VR_REFRESH", "vr", "auto", "auto|60|72|80|90|120", RESTART),   // the headset's rate; auto: a multiple of 60
+    S("VR_REQUIRED", "vr", "0", "0|1", RESTART),
+    S("VR_SCREEN_DISTANCE", "vr", "2.0", NULL, RESTART),   // metres
+    S("VR_SCREEN_WIDTH", "vr", "2.4", NULL, RESTART),   // metres
+    S("VR_WORLD_SCALE", "vr", "1", NULL, RESTART),   // game units per metre: MK World's unit is a metre (the race camera moves 25-45 units a second)
     S("STICK_DEADZONE", "input", "8", "0..40", LIVE),
     // Racing wheels (input/wheel.c, wheel_ffb.c). Steering: the range the wheel's driver reports lock to lock, the
     // lock that gives the game full steering (180: a kart's quick steering, 90 degrees each way; 270 felt far too slow on a

@@ -14,6 +14,7 @@
 #include "vk_reflex_frame.h"
 #include "vk_temporal.h"
 #include "vk.h"
+#include "vr.h"
 #include "vk_defaults.h"
 #include "vk_gpu_check.h"
 #include "platform/platform.h"
@@ -113,7 +114,11 @@ static int create_instance(void) {
                                .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext,
                                .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers};
     rdoc_init();
-    VkResult r = vkCreateInstance(&ci, NULL, &g_vk.instance);
+    // VR (runtime/vr): through OpenXR, which adds the extensions its compositor needs; otherwise, or when it fails
+    // and MKW_VR_REQUIRED is off, the desktop's own instance
+    int by_xr = 0;
+    VkResult r = vr_vk_create_instance(&ci, &g_vk.instance, &by_xr);
+    if (!by_xr) r = vkCreateInstance(&ci, NULL, &g_vk.instance);
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateInstance failed (%d); is a Vulkan 1.3 driver installed?", (int)r); return 0; }
     g_vk.validation = validate;
     if (validate) {
@@ -262,9 +267,11 @@ static int pick_device(void) {
     const char *name;
     int want = gpu_want(&name);
     int best = -1, best_score = -1;
+    VkPhysicalDevice xr_pd = vr_vk_physical_device(g_vk.instance);   // VR: the GPU the headset is on, only
     for (uint32_t i = 0; i < n; i++) {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(pd[i], &p);
+        if (xr_pd && pd[i] != xr_pd) { rt_log("vk: gpu %u skipped: the headset is on another one", i); continue; }
         rt_log("vk: gpu %u: %s (type %d, api %u.%u.%u)", i, p.deviceName, (int)p.deviceType, VK_API_VERSION_MAJOR(p.apiVersion),
                VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion));
         char miss[VK_GPU_EXT_MAX];
@@ -577,13 +584,13 @@ static int create_device(void) {
                has_fbl && c->fbl.attachmentFeedbackLoopLayout, has_lr && c->lr.dynamicRenderingLocalRead);
     }
 
-    float prio = 1.0f, prios[2] = {1.0f, 1.0f}, clk_prio = 0.0f;
+    float prio = 1.0f, prios[3] = {1.0f, 1.0f, 1.0f}, clk_prio = 0.0f;
     // Frame generation's work (its copies aside), its blits and its presents go to a second queue of the graphics
     // family (vk_framegen.c): on the game's queue each game submission waited behind the last frame's generation
     // (1.8-2.4 ms of GPU at 4K), and the game's fence waits pushed 4 % of its frames past 20 ms (ab-flip0, 15/11/2026).
     // NX2navi makes queues of its own for its frame generation the same way. Only with frame generation asked for at
     // start (MKW_FG_QUEUE=1 forces it, =0 never): without it the device keeps main's one queue.
-    uint32_t gq = 1;
+    uint32_t gq = 1, vr_q = 0;
     g_vk.of_family = VK_QUEUE_FAMILY_IGNORED;
     g_vk.clk_family = VK_QUEUE_FAMILY_IGNORED;
     {
@@ -595,6 +602,9 @@ static int create_device(void) {
         const char *e = cfg_get("MKW_FG_QUEUE");
         int split = e && *e ? strcmp(e, "0") != 0 : fg_start;
         if (g_vk.gfx_family < nf && qp[g_vk.gfx_family].queueCount >= 2 && split) gq = 2;
+        // VR: a queue of its own for OpenXR (its runtime submits there, and the eye copies go there), so the
+        // compositor's work never interleaves with the replay's on the game's queue (runtime/vr/vr_present.c)
+        if (vr_wanted() && g_vk.gfx_family < nf && qp[g_vk.gfx_family].queueCount > gq) vr_q = gq++;
         if (g_vk.has_oflow && c->oflow.opticalFlow) {
             for (uint32_t i = 0; i < nf; i++)
                 if (qp[i].queueCount && (qp[i].queueFlags & VK_QUEUE_OPTICAL_FLOW_BIT_NV)) { g_vk.of_family = i; break; }
@@ -635,14 +645,17 @@ static int create_device(void) {
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &c->f2, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
     vk_guard_gpu_ok();
-    VkResult r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
+    VkResult r = vr_vk_create_device(g_vk.phys, &di, &g_vk.device);   // VR: through OpenXR
+    if (r == VK_ERROR_INITIALIZATION_FAILED) r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
     free(c);
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateDevice failed (%d)", (int)r); return 0; }
     vk_lat_device(g_vk.device, g_vk.has_present_wait);   // MKW_LATENCY's waiter (vk_latency.c)
     vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
     g_vk.fg_queue = g_vk.gfx_queue;
-    if (gq == 2) vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 1, &g_vk.fg_queue);
-    rt_log("vk: frame generation's queue: %s", gq == 2 ? "the graphics family's second" : "the game's (one queue)");
+    // VR: the session on its own queue when there was one to spare, else the game's (runtime/vr/vr_xr.c)
+    vr_vk_device_ready(g_vk.instance, g_vk.phys, g_vk.device, g_vk.gfx_family, vr_q);
+    if (gq - (vr_q != 0) == 2) vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 1, &g_vk.fg_queue);
+    rt_log("vk: frame generation's queue: %s", gq - (vr_q != 0) == 2 ? "the graphics family's second" : "the game's (one queue)");
     if (g_vk.xfer_family != g_vk.gfx_family) vkGetDeviceQueue(g_vk.device, g_vk.xfer_family, 0, &g_vk.xfer_queue);
     else { g_vk.xfer_queue = g_vk.gfx_queue; g_vk.xfer_shared = 1; }
     if (g_vk.has_oflow) {
@@ -755,6 +768,7 @@ volatile uint64_t vk_destroy_gen;   // vk_destroy_count.h
 static long g_errors_total;     // outlives the device so the probe can print it after vk_shutdown
 
 static void destroy_all(void) {
+    vr_vk_shutdown();
     gfx_window_release_vk();
     vk_rfx_shutdown();
     vk_pstate_shutdown();

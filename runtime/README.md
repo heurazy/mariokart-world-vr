@@ -16,6 +16,7 @@ behind that code was seen there, not in MKW.
 | [audio/](audio/README.md) | The SDK's audio renderer and its effects |
 | [input/](input/README.md) | Controllers, keyboard, mouse, gyro |
 | [gfx/](gfx/README.md) | NVN over Vulkan: API front end (`nvn/`) and back end (`vk/`) |
+| [vr/](vr/README.md) | OpenXR VR (port of Wiicompiled VR PLUS, GPL-3.0): stereo through the scene camera, swapchains, VR controllers |
 | [platform/](platform/README.md) | Operating system layer: `linux.c`, `win32.c` |
 | [plugin/](plugin/README.md) | Native plugins of the enabled mods and the API they get (`mkw_plugin.h`) |
 | [ui/](ui/README.md) | Menu and overlay (Dear ImGui) |
