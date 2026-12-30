@@ -15,7 +15,8 @@
 #include "vk.h"
 #include "platform/platform.h"
 
-// MKW_INPUT_SCRIPT=<file>: lines "<frame> <button> [hold]" or "<frame> LSTICK|RSTICK <x> <y> [hold]", ORed into the real input.
+// MKW_INPUT_SCRIPT=<file>: lines "<frame> <button> [hold]", "<frame> LSTICK|RSTICK <x> <y> [hold]" or "<frame> TOUCH <x> <y> [hold]"
+// (a finger on the touch screen, sdk/ov/ov_touch.c), ORed into the real input.
 // <frame> and its hold are 60 Hz ticks of game time since the first present (frame_step_ticks: presents at 60 fps), so
 // the title menus get the presses at the same game time at any frame limit. A line "@<ms> ..." is timed instead: <ms>
 // and its hold are milliseconds of the world clock (frame_step_world_us, game time since the loaded save's first
@@ -66,7 +67,13 @@ static int script_parse(char *line, int ln, ScriptEv *out) {
     if (player) snprintf(who, sizeof who, "p%d ", player + 1);
     long a, b;
     double c;
-    if (!strcmp(name, "LSTICK") || !strcmp(name, "RSTICK")) {
+    if (!strcmp(name, "TOUCH")) {   // a finger on the touch screen at x y (its pixels), for hold
+        int n = sscanf(line + off, "%ld %ld %lf", &a, &b, &c);
+        if (n < 2) { rt_log("input: script line %d: TOUCH needs x y [hold]", ln); return -1; }
+        e.stick = 3; e.x = (int32_t)a; e.y = (int32_t)b;
+        if (n >= 3 && c > 0) e.hold = (uint64_t)(c * unit + 0.5);
+        snprintf(e.text, sizeof e.text, "%sTOUCH %d %d", who, e.x, e.y);
+    } else if (!strcmp(name, "LSTICK") || !strcmp(name, "RSTICK")) {
         int n = sscanf(line + off, "%ld %ld %lf", &a, &b, &c);
         if (n < 2) { rt_log("input: script line %d: %s needs x y [hold]", ln, name); return -1; }
         e.stick = name[0] == 'L' ? 1 : 2; e.x = (int32_t)a; e.y = (int32_t)b;
@@ -192,7 +199,19 @@ void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2], int player) {
     plat_mutex_unlock(&script_lock);
 }
 
+static int touch_on, touch_x, touch_y;   // a TOUCH line's finger, as of player 1's last poll
+
+// sdk/ov/ov_touch.c: the script's finger on the touch screen, if any.
+int input_script_touch(int *x, int *y) {
+    plat_mutex_lock(&script_lock);
+    int on = touch_on;
+    *x = touch_x, *y = touch_y;
+    plat_mutex_unlock(&script_lock);
+    return on;
+}
+
 static void script_apply_locked(uint64_t *b, int32_t sl[2], int32_t sr[2], int player) {
+    if (player == 0) touch_on = 0;
     if (!script_n || seqwatch_hold()) return;   // MKW_SEQ_HOLD: e.g. no presses during the cup movie
     if (hacks_locked()) return;   // a plugin's lock (core/hacks/lock.c): no scripted input, nor MKW_CTL's
     uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), tick = frame_step_ticks();
@@ -208,7 +227,8 @@ static void script_apply_locked(uint64_t *b, int32_t sl[2], int32_t sr[2], int p
             else rt_log("input: script frame %llu tick %llu: %s", (unsigned long long)fr, (unsigned long long)tick, e->text);
         }
         if (e->every && (now - e->at) % e->every < PULSE_TICKS) continue;   // the short release, then held again
-        if (e->stick) { int32_t *s = e->stick == 1 ? sl : sr; s[0] = e->x; s[1] = e->y; }
+        if (e->stick == 3) touch_on = 1, touch_x = e->x, touch_y = e->y;
+        else if (e->stick) { int32_t *s = e->stick == 1 ? sl : sr; s[0] = e->x; s[1] = e->y; }
         else *b |= 1ull << e->bit;
     }
 }

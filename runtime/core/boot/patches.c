@@ -322,6 +322,8 @@ static void host_camera_fov(Cpu *c) {
         uint64_t base = *(uint64_t *)(uintptr_t)(c->x[19] + 0x90);
         // the player camera's own view: [x21+0x90] + player * 0x900 + 0x550, where the entry's came from
         uint64_t cams = c->x[21] ? *(uint64_t *)(uintptr_t)(c->x[21] + 0x90) : 0;
+        if (cnt && base) vr_fp_scan(c->x, (float *)(uintptr_t)(base + 8));
+        vr_fp_kart(c->x[21]);   // first person: the player's kart's pose (runtime/vr/vr_fp.c)
         if (cnt && base) vr_cam_cpu_view((float *)(uintptr_t)(base + 8), cams ? (float *)(uintptr_t)(cams + 0x550) : NULL, a);
     }
     // Emulate the replaced fmul s8, s0, s13 (s14 on 1.8.0), including scalar upper-lane clearing.

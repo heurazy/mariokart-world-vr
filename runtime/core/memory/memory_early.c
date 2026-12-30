@@ -15,6 +15,7 @@
 #include "host.h"
 #include "kernel_int.h"
 #include "memory_int.h"
+#include "vr.h"
 
 #define PAGE 0x1000ull
 #define EW_KINDS 6
@@ -68,7 +69,10 @@ static struct { uint64_t pc, n; } rt_pc[8];   // frz_lock: where the runtime's o
 // laptop (RX 6600M, 27/11/2026) measured them frame-time neutral. A value outside 0-3 warns and takes the default.
 static int early_cfg(void) {
 #ifdef _WIN32
-    const int def = 0;
+    // VR (MKW_VR): 3, and so no MKW_SUBMIT_CATCHUP. The catch-up's wait for each submit's replay and GPU work held the
+    // VR race at ~49 fps; with the watches it ran at ~58, and no early read of the race waited (0 in 600 frames;
+    // Ryzen 5 7500F, RTX 5070, both eyes drawn, 05/12/2026).
+    const int def = vr_wanted() ? 3 : 0;
 #else
     const int def = 3;
 #endif

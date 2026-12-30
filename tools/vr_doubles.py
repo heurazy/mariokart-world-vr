@@ -16,7 +16,7 @@ A feature that breaks this is drawn for the wrong eye somewhere: a shadow cast t
 eyes, a sky drawn with one eye's camera in both, an effect left with the game camera. The report counts them per pair,
 in the upper band (sky) and below; pictures with --out mark them (red: beyond infinity, yellow: vertical).
 
-  uv run --with numpy --with pillow --with opencv-python python tools/vr_doubles.py <game dir> [--log LOG] [--out DIR]
+  uv run --with numpy --with pillow --with opencv-python python tools/vr_doubles.py <game dir> [--log LOG] [--out DIR] [--native]
 
 Useful with MKW_VR_FAKE_HEAD=1 (the idle headset's head straight ahead, so the kart and its shadow are in view) and
 MKW_VR_FAKE_YAW=<degrees>:<seconds> (the head turned to and fro). Example, from the game directory:
@@ -37,6 +37,7 @@ def parse(log):
     shots = {}
     pat_e = re.compile(r"vrshot (\S+) eye (\d) pos (\S+) (\S+) (\S+) quat (\S+) (\S+) (\S+) (\S+) fov (\S+) (\S+) (\S+) (\S+)")
     pat_v = re.compile(r"vrshot (\S+) view((?: \S+){12})")
+    pat_f = re.compile(r"vrshot (\S+) frame (\d+)")
     with open(log, encoding="utf-8", errors="replace") as f:
         for line in f:
             m = pat_e.search(line)
@@ -44,6 +45,10 @@ def parse(log):
                 d = shots.setdefault(m.group(1), {})
                 d["eye"] = int(m.group(2))
                 d["fov"] = [float(x) for x in m.group(10, 11, 12, 13)]   # left, right, up, down (radians)
+                continue
+            m = pat_f.search(line)
+            if m:
+                shots.setdefault(m.group(1), {})["frame"] = int(m.group(2))
                 continue
             m = pat_v.search(line)
             if m:
@@ -90,9 +95,12 @@ def match(fa, fb):
     return out
 
 
-def measure(game, shots, i, outdir, band=0.3, tol=2.5):
-    """Picture i against the other eye's pictures i-1 and i+1; disparities as right minus left."""
-    (pr, dr), (p0, d0), (p1, d1) = shots[i], shots[i - 1], shots[i + 1]
+def measure(game, shots, i, outdir, band=0.3, tol=2.5, native=None):
+    """Picture i against the other eye's pictures i-1 and i+1; disparities as right minus left. native: both eyes are
+    drawn from each frame (MKW_VR_NATIVE_STEREO): the index of the left picture of the right one's own frame, alone."""
+    (pr, dr), (p0, d0), (p1, d1) = shots[i], shots[i - 1], shots[i + 1 if i + 1 < len(shots) else i - 1]
+    if native is not None:
+        (p0, d0) = (p1, d1) = shots[native]
     R = cv2.imread(os.path.join(game, pr), cv2.IMREAD_GRAYSCALE)
     L0 = cv2.imread(os.path.join(game, p0), cv2.IMREAD_GRAYSCALE)
     L1 = cv2.imread(os.path.join(game, p1), cv2.IMREAD_GRAYSCALE)
@@ -147,17 +155,25 @@ def main():
     ap.add_argument("--log", default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--tol", type=float, default=2.5, help="pixels (half size pictures) of disparity error allowed")
+    ap.add_argument("--native", action="store_true", help="native stereo captures: each right picture with the left one of its frame")
     a = ap.parse_args()
     log = a.log or os.path.join(a.game, "logs", "mkw.log")
     shots = parse(log)
     if a.out:
         os.makedirs(a.out, exist_ok=True)
     rows = []
-    for i in range(1, len(shots) - 1):
+    for i in range(0 if a.native else 1, len(shots) - (0 if a.native else 1)):
         e = shots[i][1]["eye"]
-        if shots[i - 1][1]["eye"] == e or shots[i + 1][1]["eye"] == e:
+        same = None
+        if a.native:   # the left picture of the same frame (logged with the frame's number)
+            fr = shots[i][1].get("frame")
+            same = next((j for j in (i - 1, i + 1) if 0 <= j < len(shots) and shots[j][1]["eye"] == 0 and
+                         fr is not None and shots[j][1].get("frame") == fr), None)
+            if e != 1 or same is None:
+                continue
+        elif shots[i - 1][1]["eye"] == e or shots[i + 1][1]["eye"] == e:
             continue
-        r = measure(a.game, shots, i, a.out, tol=a.tol)
+        r = measure(a.game, shots, i, a.out, tol=a.tol, native=same)
         rows.append(r)
         print(f"{os.path.basename(shots[i][0])}: {r['n']:4d} features | sky {r['up']:4d}: beyond infinity "
               f"{r['beyond_up']:3d}, vertical {r['vert_up']:3d}, disparity {r['sky_dx']:+6.1f} {r['sky_dy']:+6.1f} px "

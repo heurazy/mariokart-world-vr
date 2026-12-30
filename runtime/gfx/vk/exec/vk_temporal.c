@@ -721,8 +721,81 @@ unsigned vk_tmp_ffx_view;
 #endif
 
 // VR: every other bound block that copies the camera (runtime/vr/vr_cam.c vr_cam_patch_any): lighting, shadows
+// A frame binds ~150 000 blocks per replay, the same ones draw after draw: each (address, size) is looked at once per
+// snapshot and camera generation on a thread (a binding found or not, settled or not, changes only with those). The
+// lookup and check at every binding cost the race replay ~9 ms a frame with both eyes (MKW_VR_NOCOPIES=1: 28 -> 19 ms,
+// 05/12/2026). MKW_VR_COPY_MEMO=0: as before.
+// Native stereo resubmission (vk_ns.c): while a submission is kept, each patch call's block, kind and context are
+// noted with the rows the left eye's patch changed, for the right eye's rows to be made from it at the present.
+static _Thread_local uint8_t vr_jb[0x1000];
+static void vr_j_before(int on, const uint8_t *map, const uint8_t *host, uint32_t n) {
+    if (on) memcpy(vr_jb, host ? host : map, n > sizeof vr_jb ? sizeof vr_jb : n);
+}
+static void vr_j_note(int on, int kind, uint64_t addr, uint32_t n, uint32_t size, uint32_t pw, uint32_t ph, uint8_t *map,
+                      uint8_t *host) {
+    if (!on) return;
+    if (n > sizeof vr_jb) n = sizeof vr_jb;
+    VkNsJ e = {.kind = (uint8_t)kind, .has_host = host != NULL, .llo = 1, .lhi = 0, .n = n, .size = size, .pw = pw,
+               .ph = ph, .addr = addr};
+    const uint8_t *a = host ? host : map;
+    // A call that left the block as it was (no camera in it, or a block an earlier call already turned) turns nothing
+    // for the right eye either: ~16 500 calls a submission, ~45 blocks changed (1.4 ms a frame at the present). One
+    // compare of the whole block first: row by row, every effects block cost ~1.2 ms a frame more on the chunk threads.
+    if (!memcmp(vr_jb, a, n)) return;
+    if (!vk_usnap_where(map, &e.buf, &e.off)) return;
+    int lo = -1, hi = -1;
+    for (uint32_t r = 0; r * 16 < n; r++) {
+        uint32_t m = n - r * 16 < 16 ? n - r * 16 : 16;
+        if (memcmp(vr_jb + r * 16, a + r * 16, m)) hi = (int)r, lo = lo < 0 ? (int)r : lo;
+    }
+    if (lo < 0) return;
+    e.llo = (uint16_t)lo, e.lhi = (uint16_t)hi;
+    vk_ns_journal_add(&e);
+}
+
+typedef struct { uint64_t addr, size, ugen, cgen; } VrMemo;
+static _Thread_local VrMemo vr_memo[8192];
+static VrMemo *vr_memo_slot(uint64_t addr, uint64_t size) {
+    return &vr_memo[(((addr >> 4) ^ size * 0x9E3779B97F4A7C15ull) * 0xC2B2AE3D27D4EB4Full >> 51) & 8191];
+}
+static int vr_copy_memo(uint64_t addr, uint64_t size) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("VR_COPY_MEMO", "1");
+    if (!on) return 0;
+    extern uint64_t vr_cam_gen(void);
+    uint64_t ug = vk_usnap_gen(), cg = vr_cam_gen();
+    VrMemo *m = vr_memo_slot(addr, size);
+    if (m->addr == addr && m->size == size && m->ugen == ug && m->cgen == cg) return 1;
+    *m = (VrMemo){addr, size, ug, cg};
+    return 0;
+}
+static void vr_copy_forget(uint64_t addr, uint64_t size) {   // to be looked at again (vr_cam_patch_any returned 0)
+    VrMemo *m = vr_memo_slot(addr, size);
+    if (m->addr == addr && m->size == size) m->addr = 0;
+}
+
+// MKW_VR_DRAW_TIME=1 (a measurement): what the VR part of each draw costs the replay's threads
+static int vdt_on = -1;
+static volatile uint64_t vdt_ns[5], vdt_n[5];   // camera, effects, copies, copies looked at, HUD
+static void vdt_add(int k, uint64_t t0) {
+    __atomic_fetch_add(&vdt_ns[k], kern_now_ns() - t0, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&vdt_n[k], 1, __ATOMIC_RELAXED);
+}
+static void vdt_log(void) {
+    static volatile uint64_t draws;
+    if (__atomic_add_fetch(&draws, 1, __ATOMIC_RELAXED) % 70000) return;
+    static const char *const nm[5] = {"camera", "effects", "copies", "copies looked at", "HUD"};
+    char buf[512];
+    int k = 0;
+    for (int i = 0; i < 5; i++)
+        k += snprintf(buf + k, sizeof buf - (size_t)k, "%s %s %.2f ms (%llu)", i ? "," : "", nm[i],
+                      __atomic_exchange_n(&vdt_ns[i], 0, __ATOMIC_RELAXED) / 1e6,
+                      (unsigned long long)__atomic_exchange_n(&vdt_n[i], 0, __ATOMIC_RELAXED));
+    rt_log("vr: per 70000 draws, summed over the threads:%s (MKW_VR_DRAW_TIME)", buf);
+}
+
 static void vr_patch_stages(VkExec *ex, int s0, int s1) {
-    extern void vr_cam_patch_any(uint64_t size, uint8_t *map, uint8_t *host, uint64_t serial);
+    extern int vr_cam_patch_any(uint64_t size, uint8_t *map, uint8_t *host, uint64_t serial);
     static int off = -1;   // MKW_VR_NOCOPIES=1 (a test): the other copies are left as the game made them
     if (off < 0) off = rt_knob("VR_NOCOPIES", "0");
     if (off || !vr_active()) return;
@@ -732,9 +805,17 @@ static void vr_patch_stages(VkExec *ex, int s0, int s1) {
             const p_bind_buf *u = &ex->ubo[st][i];
             if (!u->addr || u->size < 48) continue;
             uint64_t n = u->size > 0x1000 ? 0x1000 : u->size;
+            if (vr_copy_memo(u->addr, n)) continue;
+            uint64_t t0 = vdt_on > 0 ? kern_now_ns() : 0;
             uint8_t *map, *host;
             uint64_t serial;
-            if (vk_usnap_bytes(u->addr, n, align ? align : 256, &map, &host, &serial)) vr_cam_patch_any(n, map, host, serial);
+            if (vk_usnap_bytes(u->addr, n, align ? align : 256, &map, &host, &serial)) {
+                int jn = vk_ns_journal_on();
+                vr_j_before(jn, map, host, (uint32_t)n);
+                if (!vr_cam_patch_any(n, map, host, serial)) vr_copy_forget(u->addr, n);
+                vr_j_note(jn, 2, u->addr, (uint32_t)n, (uint32_t)n, 0, 0, map, host);
+            }
+            if (t0) vdt_add(3, t0);
         }
 }
 
@@ -747,7 +828,12 @@ static void vr_ui_stage(VkExec *ex) {
         if (!u->addr || u->size < 64) continue;
         uint8_t *map, *host;
         uint64_t serial;
-        if (vk_usnap_bytes(u->addr, 64, align ? align : 256, &map, &host, &serial)) vr_ui_patch(u->size, map, host, serial);
+        if (vk_usnap_bytes(u->addr, 64, align ? align : 256, &map, &host, &serial)) {
+            int jn = vk_ns_journal_on();
+            vr_j_before(jn, map, host, 64);
+            vr_ui_patch(u->size, map, host, serial);
+            vr_j_note(jn, 3, u->addr, 64, (uint32_t)u->size, 0, 0, map, host);
+        }
     }
 }
 
@@ -808,35 +894,53 @@ int vk_tmp_draw(VkExec *ex, const GfxShader *vs, const GfxShader *fs) {
         // the blocks are read from the snapshot's host copy (cached memory) from the next submission on: thousands of
         // reads a frame from the arena (write-combined, uncached) cost the replay ~80 ms a frame in the headset
         vk_usnap_host_wanted = 1;
+        if (vdt_on < 0) vdt_on = rt_knob("VR_DRAW_TIME", "0");
+        uint64_t t0 = vdt_on > 0 ? kern_now_ns() : 0;
         const p_bind_buf *u = &ex->ubo[0][1];
-        if (u->size == CAM_BYTES && u->addr && scene_pass(ex)) {
+        // (each camera copy once per pass size: vr_cam_patch takes the camera's lock, ~3 500 draws a replay)
+        if (u->size == CAM_BYTES && u->addr && scene_pass(ex) &&
+            !vr_copy_memo(u->addr, CAM_BYTES | (uint64_t)ex->pass_w << 16 | (uint64_t)ex->pass_h << 40)) {
             uint8_t *map, *host;
             uint64_t serial;
             uint64_t align = vk_ctx()->props.limits.minUniformBufferOffsetAlignment;
-            if (vk_usnap_bytes(u->addr, CAM_BYTES, align ? align : 256, &map, &host, &serial))
+            if (vk_usnap_bytes(u->addr, CAM_BYTES, align ? align : 256, &map, &host, &serial)) {
+                int jn = vk_ns_journal_on();
+                vr_j_before(jn, map, host, CAM_BYTES);
                 vr_cam_patch(u->addr, CAM_BYTES, ex->pass_w, ex->pass_h, map, host, serial);
-            else {
+                vr_j_note(jn, 0, u->addr, CAM_BYTES, CAM_BYTES, ex->pass_w, ex->pass_h, map, host);
+            } else {
                 extern void vr_cam_missed(void);
                 vr_cam_missed();
             }
         }
+        if (t0) vdt_add(0, t0), t0 = kern_now_ns();
         // the effects' own view (nn::vfx2's ViewParam, 0x250 bytes, at another vertex binding): the same eye
         if (scene_pass(ex)) {
-            extern void vr_cam_patch_fx(uint64_t size, uint32_t pass_w, uint32_t pass_h, uint8_t *map, uint8_t *host,
+            extern int vr_cam_patch_fx(uint64_t size, uint32_t pass_w, uint32_t pass_h, uint8_t *map, uint8_t *host,
                                         uint64_t serial);
             uint64_t align = vk_ctx()->props.limits.minUniformBufferOffsetAlignment;
             for (int i = 0; i < 18; i++) {
                 const p_bind_buf *f = &ex->ubo[0][i];
                 if (i == 1 || !f->addr || f->size < 0x250 || f->size > 0x300) continue;
+                // (once per snapshot, camera and pass size, as the camera's copies: the same block draw after draw)
+                uint64_t key = 0x250 | (uint64_t)ex->pass_w << 16 | (uint64_t)ex->pass_h << 40;
+                if (vr_copy_memo(f->addr, key)) continue;
                 uint8_t *map, *host;
                 uint64_t serial;
-                if (vk_usnap_bytes(f->addr, 0x250, align ? align : 256, &map, &host, &serial))
-                    vr_cam_patch_fx(f->size, ex->pass_w, ex->pass_h, map, host, serial);
+                if (vk_usnap_bytes(f->addr, 0x250, align ? align : 256, &map, &host, &serial)) {
+                    int jn = vk_ns_journal_on();
+                    vr_j_before(jn, map, host, 0x250);
+                    if (!vr_cam_patch_fx(f->size, ex->pass_w, ex->pass_h, map, host, serial)) vr_copy_forget(f->addr, key);
+                    vr_j_note(jn, 1, f->addr, 0x250, (uint32_t)f->size, ex->pass_w, ex->pass_h, map, host);
+                }
             }
         }
+        if (t0) vdt_add(1, t0), t0 = kern_now_ns();
         vr_patch_stages(ex, 0, 4);
-    }
-    if (vs) vr_ui_stage(ex);
+        if (t0) vdt_add(2, t0), t0 = kern_now_ns();
+        if (vs) vr_ui_stage(ex);
+        if (t0) vdt_add(4, t0), vdt_log();
+    } else if (vs) vr_ui_stage(ex);
     if (vs) vr_scan_stages(ex, 0, 4);   // after the rewrite: what is left of the game camera
     if (vs) vr_ui_scan_stages(ex);
     if (vs && wheel_feel_wanted()) {   // a racing wheel's road feel (input/kart_feel.c): each scene camera's inverse view
@@ -2218,4 +2322,89 @@ static void dlssg_release(void) {
     if (G.feat && N.release) N.release(G.feat), G.feat = NULL;
     for (int i = 0; i < FGB; i++)
         if (G.db[i]) vmaDestroyBuffer(vk_ctx()->vma, G.db[i], G.dm[i]), G.db[i] = VK_NULL_HANDLE, G.dmap[i] = NULL;
+}
+
+// ---- Native stereo resubmission: the right eye's blocks (vk_ns.c)
+// A kept submission's journal played again with the right eye's camera (the caller set vr_cam_pass(1)) on copies of
+// the blocks as the game wrote them (take: the snapshot kept before the left eye's patches), in the order the patches
+// came; the rows either eye changed go to the staging for the arenas.
+void vk_tmp_vr_right(const VkNsCap *c, const void *take) {
+    extern int vr_cam_patch_any(uint64_t size, uint8_t *map, uint8_t *host, uint64_t serial);
+    extern int vr_cam_patch_fx(uint64_t size, uint32_t pass_w, uint32_t pass_h, uint8_t *map, uint8_t *host, uint64_t serial);
+    const VkNsJ *j;
+    int nj = vk_ns_cap_journal(c, &j);
+    if (!nj || !take) return;
+    typedef struct { VkBuffer buf; uint64_t off, addr; uint32_t n, cap; int lo, hi, bad; uint8_t *b; const uint8_t *raw; } W;
+    static W *w;
+    static int cw, *slot, nslot;
+    static uint8_t *pool;
+    static size_t cpool;
+    size_t used = 0;
+    if (nj > cw && !(w = realloc(w, sizeof *w * (size_t)(cw = nj)))) rt_fatal("vk: out of memory (right eye's blocks)");
+    int ns = 1;
+    while (ns < 2 * nj) ns *= 2;
+    if (ns > nslot) {
+        free(slot);
+        if (!(slot = malloc(sizeof *slot * (size_t)ns))) rt_fatal("vk: out of memory (right eye's blocks)");
+        nslot = ns;
+    }
+    memset(slot, 0xff, sizeof *slot * (size_t)ns);
+    size_t need = (size_t)nj * 0x1000;   // at most a page a block
+    if (need > cpool) {
+        free(pool);
+        if (!(pool = malloc(need))) rt_fatal("vk: out of memory (right eye's blocks)");
+        cpool = need;
+    }
+    static uint64_t serial = 1ull << 62;
+    serial++;
+    int nw = 0;
+    for (int i = 0; i < nj; i++) {
+        const VkNsJ *e = &j[i];
+        uint64_t h = ((uint64_t)(uintptr_t)e->buf * 0x9E3779B97F4A7C15ull ^ e->off * 0xC2B2AE3D27D4EB4Full) >> 20;
+        int k = (int)(h & (uint64_t)(ns - 1));
+        while (slot[k] >= 0 && (w[slot[k]].buf != e->buf || w[slot[k]].off != e->off)) k = (k + 1) & (ns - 1);
+        W *x;
+        if (slot[k] < 0) {
+            x = &w[slot[k] = nw++];
+            *x = (W){e->buf, e->off, e->addr, 0, 0x1000, INT32_MAX, -1, 0, pool + used, NULL};
+            used += 0x1000;
+        } else x = &w[slot[k]];
+        if (x->bad) continue;
+        if (e->n > x->n) {   // (more of the block than an earlier patch read)
+            const uint8_t *raw = vk_usnap_take_bytes(take, e->addr, e->addr + e->n);
+            if (!raw) {
+                x->bad = 1;
+                continue;
+            }
+            memcpy(x->b + x->n, raw + x->n, e->n - x->n);
+            x->raw = raw, x->n = e->n;
+        }
+        if (e->llo <= e->lhi) x->lo = e->llo < x->lo ? e->llo : x->lo, x->hi = e->lhi > x->hi ? e->lhi : x->hi;
+        uint8_t *m = x->b, *hst = e->has_host ? x->b : NULL;
+        switch (e->kind) {
+        case 0: vr_cam_patch(e->addr, CAM_BYTES, e->pw, e->ph, m, hst, serial); break;
+        case 1: vr_cam_patch_fx(e->size, e->pw, e->ph, m, hst, serial); break;
+        case 2: vr_cam_patch_any(e->n, m, hst, serial); break;
+        default: vr_ui_patch(e->size, m, hst, serial); break;
+        }
+    }
+    static uint64_t blocks, rows, frames, sent;
+    for (int i = 0; i < nw; i++) {
+        W *x = &w[i];
+        if (x->bad || !x->raw) continue;
+        int lo = x->lo, hi = x->hi;
+        for (uint32_t r = 0; r * 16 < x->n; r++) {
+            uint32_t m = x->n - r * 16 < 16 ? x->n - r * 16 : 16;
+            if (memcmp(x->b + r * 16, x->raw + r * 16, m)) hi = (int)r > hi ? (int)r : hi, lo = (int)r < lo ? (int)r : lo;
+        }
+        if (lo > hi) continue;
+        uint64_t a = (uint64_t)lo * 16, z = (uint64_t)(hi + 1) * 16;
+        if (z > x->n) z = x->n;
+        blocks++, rows += (uint64_t)(hi - lo + 1);
+        sent += vk_ns_stage(x->buf, x->off + a, x->b + a, z - a) ? 1 : 0;
+    }
+    if (++frames % 2400 == 0)
+        rt_log("vr: right eye's blocks over 2400 submissions: %llu journalled, %.1f a submission sent (%.1f rows each), %llu "
+               "left out (no room)", (unsigned long long)nj, blocks / 2400.0, blocks ? (double)rows / blocks : 0.0,
+               (unsigned long long)(blocks - sent)), blocks = rows = sent = 0;
 }

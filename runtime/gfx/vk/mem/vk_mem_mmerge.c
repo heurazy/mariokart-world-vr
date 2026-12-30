@@ -462,7 +462,7 @@ int mmerge_prologue(VkCommandBuffer cb, int after_uploads) {
         barrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, after_uploads ? VK_ACCESS_2_MEMORY_READ_BIT : 0), rec++;
     }
-    if (ended) vk_completion_add(ended->fence, give_back, ended), ended = NULL;   // its last bases are in
+    if (ended) vk_completion_add_free(ended->fence, give_back, ended), ended = NULL;   // its last bases are in
     plat_mutex_unlock(&mm_lock);
     return rec;
 }
@@ -497,7 +497,7 @@ int mmerge_end(VkCommandBuffer cb, uint64_t fence, uint64_t *bytes) {
         static int warned;
         if (!warned++) rt_log("mem: mirror merge: a submission's last bases were never recorded");
         __atomic_sub_fetch(&npending, ended->nbp, __ATOMIC_RELEASE);
-        vk_completion_add(ended->fence, give_back, ended), ended = NULL;
+        vk_completion_add_free(ended->fence, give_back, ended), ended = NULL;
     }
     MSub *s = cur;
     if (s && njobs) {
@@ -564,7 +564,7 @@ int mmerge_end(VkCommandBuffer cb, uint64_t fence, uint64_t *bytes) {
     if (s) {
         s->fence = fence;
         if (s->nbp) ended = s;   // the last part's prologue takes its last bases, then gives it back
-        else vk_completion_add(fence, give_back, s);
+        else vk_completion_add_free(fence, give_back, s);
         cur = NULL;
     }
     plat_mutex_unlock(&mm_lock);

@@ -139,6 +139,16 @@ static const CfgRow rows[] = {
     S("VR_SCREEN_DISTANCE", "vr", "2.0", NULL, RESTART),   // metres
     S("VR_SCREEN_WIDTH", "vr", "2.4", NULL, RESTART),   // metres
     S("VR_WORLD_SCALE", "vr", "1", NULL, RESTART),   // game units per metre: MK World's unit is a metre (the race camera moves 25-45 units a second)
+    // the VR tab (ui/menu/settings_tabs.cpp tab_vr): first person, the body, the wheel; read again when changed
+    S("VR_CAMERA", "vr", "first", "first|game", LIVE),           // the race camera (vr_fp.c)
+    S("VR_FP_COMFORT", "vr", "big", "big|good|small", LIVE),     // how much the first-person view follows the kart drawn
+    S("VR_BODY_VIEW", "vr", "full", "full|arms|hands", LIVE),    // the driver's body shown in first person (vr_body.c)
+    S("VR_BODY_HAND", "vr", "0.65", "0.3..1.2", LIVE),           // the driver's hands' size
+    S("VR_BODY_LEAN", "vr", "1", "0|1", LIVE),                   // the headset's lean bends the body
+    S("VR_WHEEL_SNAP", "vr", "0.8", "0..1", LIVE),               // how far a hand holding the wheel is pulled onto its rim
+    S("VR_WHEEL_TURN", "vr", "1", "0|1", LIVE),                  // the kart's wheel drawn turns with the hands (vr_wheel.c)
+    S("VR_RUMBLE", "vr", "100", "0..100", LIVE),                 // percent of the game's vibration on the controllers
+    S("VR_GRAB_PULSE", "vr", "60", "0..100", LIVE),              // percent: a pulse when a hand takes the wheel
     S("STICK_DEADZONE", "input", "8", "0..40", LIVE),
     // Racing wheels (input/wheel.c, wheel_ffb.c). Steering: the range the wheel's driver reports lock to lock, the
     // lock that gives the game full steering (180: a kart's quick steering, 90 degrees each way; 270 felt far too slow on a

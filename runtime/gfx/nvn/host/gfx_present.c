@@ -1047,7 +1047,9 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     }
     vk_crumb_end(cb, VK_CRUMB_OP, crumb);
     // VR: the same picture into its OpenXR swapchain image (runtime/vr/vr_present.c), released once submitted below
-    if (src) vr_present_record(cb, src, general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fmt, cx, cy, cw, ch);
+    // (the in-game menu open: the picture with the menu over it goes instead, after the overlay, to the virtual screen)
+    int vr_menu = src && overlay && !g_sc_hdr && vr_active() && menu_is_open();
+    if (src && !vr_menu) vr_present_record(cb, src, general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fmt, cx, cy, cw, ch);
     uint32_t tail = vk_crumb_op(cb, "present: overlay and hand-off to the display", g_sc_ext.width, g_sc_ext.height);
     // last: the image's layout, and the stage and access of its last write, as each step leaves it
     VkImageLayout last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -1100,6 +1102,14 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         last = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         last_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         last_write = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    }
+    if (vr_menu) {   // VR: the picture with the menu, into the headset's virtual screen (runtime/vr/vr_present.c)
+        sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        vr_present_record_menu(cb, dst, to[0], to[1], to[2], to[3], fmt, cw, ch);
+        last = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        last_write = 0;
     }
     if (cap) {
         sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,

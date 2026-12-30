@@ -79,6 +79,11 @@ static struct {
     // D3D11 sessions (vr_d3d11.c): the pending picture's bridge slot and the shared fence's value
     int d3d_k;
     uint64_t d3d_val;
+    // the in-game menu (F1) open: the window's picture with it goes to the virtual screen (vr_present_record_menu)
+    int force_screen;
+    int shot_burst;   // vr_present_shot: eye pictures still to save
+    volatile uint64_t menu_ns;
+    struct { VkImage img; VkDeviceMemory mem; uint32_t w, h; VkFormat f; } M;
 } S;
 
 static int ded_up(void) {
@@ -268,18 +273,24 @@ void vr_present_begin(uint64_t frame) {
     S.frame = frame;
 }
 
+static unsigned dbg_lost[6];
 void vr_present_record(VkCommandBuffer cb, VkImage src, VkImageLayout layout, VkFormat fmt, int x, int y, int w, int h) {
-    if (!vr_active() || !vr_xr.running || !src || w <= 0 || h <= 0 || S.pending) return;
+    if (!vr_active() || !vr_xr.running || !src || w <= 0 || h <= 0 || S.pending) {
+        dbg_lost[S.pending ? 0 : 1]++;
+        return;
+    }
     static int noimg = -1;   // MKW_VR_NOCOPY=3 (a test): no swapchain at all, the session runs with no layer
     if (noimg < 0) noimg = rt_knob("VR_NOCOPY", "0") == 3;
     if (noimg) return;
     VrFrameRec rec = {0};
-    if (!vr_frame_take(S.frame, &rec)) rec.stereo = 0;
+    if (!vr_frame_take(S.frame, &rec) || S.force_screen) rec.stereo = 0;
     int sc = rec.stereo ? (rec.eye ? SC_RIGHT : SC_LEFT) : SC_SCREEN;
     static unsigned cnt[SC_N + 1], ncall;
     cnt[sc]++;
     if (++ncall % 300 == 0) {
-        rt_log("vr: pictures over 300 presents: left %u, right %u, screen %u", cnt[0], cnt[1], cnt[2]);
+        rt_log("vr: pictures over 300 presents: left %u, right %u, screen %u (lost: pending %u, inactive %u, no bridge slot %u left %u right, left without its right %u)",
+               cnt[0], cnt[1], cnt[2], dbg_lost[0], dbg_lost[1], dbg_lost[2], dbg_lost[3], dbg_lost[4]);
+        memset(dbg_lost, 0, sizeof dbg_lost);
         memset(cnt, 0, sizeof cnt);
     }
     int copy = 0;
@@ -297,7 +308,10 @@ void vr_present_record(VkCommandBuffer cb, VkImage src, VkImageLayout layout, Vk
     if (vr_d3d_mode()) {   // into a bridge texture here; D3D11 copies it into the swapchain after the submission
         VkImage bi;
         int k = vr_d3d_slot((uint32_t)w, (uint32_t)h, &bi);
-        if (k < 0) return;
+        if (k < 0) {
+            dbg_lost[2 + (sc == SC_RIGHT)]++;
+            return;
+        }
         S.d3d_val = vr_d3d_record(cb, k, src, layout, fmt, x, y, w, h);
         S.d3d_k = k;
         S.pending = 1, S.pending_sc = sc, S.pending_rec = rec;
@@ -424,15 +438,13 @@ static int submit_dedicated(void) {
     return r == VK_SUCCESS;
 }
 
-// D3D11 sessions: the bridge slot into an acquired swapchain image, on D3D11's queue after the shared fence.
-static void d3d_submitted(int ok) {
-    if (!ok) return;
-    plat_mutex_lock(&S.lock);
-    Chain *c = &S.ch[S.pending_sc];
-    if (!c->sc) {
-        plat_mutex_unlock(&S.lock);
-        return;
-    }
+// D3D11 sessions: a picture in a bridge slot, to go into its swapchain
+typedef struct { int sc, k; uint64_t val; VrFrameRec rec; } D3dPic;
+
+// The bridge slot into an acquired swapchain image, on D3D11's queue after the shared fence. Under S.lock.
+static void d3d_deliver(const D3dPic *p) {
+    Chain *c = &S.ch[p->sc];
+    if (!c->sc) return;
     uint32_t idx = 0;
     XrSwapchainImageAcquireInfo ai = {.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     XrSwapchainImageWaitInfo wi = {.type = XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, .timeout = 100000000};   // 100 ms
@@ -440,7 +452,7 @@ static void d3d_submitted(int ok) {
     vr_xr_queue_lock();
     XrResult r = vr_fn.AcquireSwapchainImage(c->sc, &ai, &idx);
     XrResult rw = XR_SUCCEEDED(r) ? vr_fn.WaitSwapchainImage(c->sc, &wi) : r;
-    if (rw == XR_SUCCESS) vr_d3d_copy(c->tex[idx], S.d3d_k, S.d3d_val);
+    if (rw == XR_SUCCESS) vr_d3d_copy(c->tex[idx], p->k, p->val);
     // MKW_VR_SHOTS=<from>:<count> (a test, tools/vr_doubles.py): from the from-th stereo picture on, count of them
     // saved with the pose and field of view they were drawn for, to measure double vision without the player
     {
@@ -452,15 +464,34 @@ static void d3d_submitted(int ok) {
             if (stride < 1) stride = 1;
             if (from >= 0) plat_file_mkdir_p("vrshots");
         }
-        if (from >= 0 && S.pending_rec.stereo && rw == XR_SUCCESS) {
+        // vr_present_shot (both stick clicks in a race, vr_input.c): the next stereo frame's eyes, from the headset
+        static unsigned burst_set, nlive;
+        static int live_at = -1;   // MKW_VR_LIVE_SHOT=<stereo picture> (a test): as if both sticks were clicked then
+        if (live_at < 0) live_at = cfg_get("MKW_VR_LIVE_SHOT") ? atoi(cfg_get("MKW_VR_LIVE_SHOT")) : 0;
+        if (p->rec.stereo && live_at && ++nlive == (unsigned)live_at) vr_present_shot();
+        int burst = 0;
+        if (p->rec.stereo && rw == XR_SUCCESS && __atomic_load_n(&S.shot_burst, __ATOMIC_ACQUIRE) > 0) {
+            if (__atomic_fetch_sub(&S.shot_burst, 1, __ATOMIC_ACQ_REL) == 4) burst_set++, plat_file_mkdir_p("vrshots");
+            burst = 1;
+            char path[64];
+            snprintf(path, sizeof path, "vrshots/live%02u_%u_%c.png", burst_set, 4 - S.shot_burst, p->rec.eye ? 'R' : 'L');
+            vr_d3d_capture(p->k, p->val, path);
+            const VrFrameRec *q = &p->rec;
+            rt_log("vr: a picture from the headset: %s (frame %llu, eye %d, head %.3f %.3f %.3f quat %.4f %.4f %.4f %.4f)", path,
+                   (unsigned long long)(q->frame & ~VR_FRAME_EYE2), q->eye, q->pose.position.x, q->pose.position.y,
+                   q->pose.position.z, q->pose.orientation.x, q->pose.orientation.y, q->pose.orientation.z,
+                   q->pose.orientation.w);
+        }
+        if (!burst && from >= 0 && p->rec.stereo && rw == XR_SUCCESS) {
             unsigned i = nst++;
             extern void vr_cam_scan_arm(void);
             if (i + 3 == (unsigned)from) vr_cam_scan_arm();
-            if (i >= (unsigned)from && i < (unsigned)(from + count * stride) && (i - from) % stride < 2) {
+            if (i >= (unsigned)from && i < (unsigned)(from + count * stride) && (i - from) % stride < 3) {   // (three: a whole frame of either eye order)
                 char path[64];
-                snprintf(path, sizeof path, "vrshots/s%04u_%c.png", i, S.pending_rec.eye ? 'R' : 'L');
-                vr_d3d_capture(S.d3d_k, S.d3d_val, path);
-                const VrFrameRec *q = &S.pending_rec;
+                snprintf(path, sizeof path, "vrshots/s%04u_%c.png", i, p->rec.eye ? 'R' : 'L');
+                vr_d3d_capture(p->k, p->val, path);
+                const VrFrameRec *q = &p->rec;
+                rt_log("vrshot %s frame %llu", path, (unsigned long long)(q->frame & ~VR_FRAME_EYE2));
                 rt_log("vrshot %s eye %d pos %.5f %.5f %.5f quat %.6f %.6f %.6f %.6f fov %.6f %.6f %.6f %.6f", path, q->eye,
                        q->pose.position.x, q->pose.position.y, q->pose.position.z, q->pose.orientation.x,
                        q->pose.orientation.y, q->pose.orientation.z, q->pose.orientation.w, q->fov.angleLeft,
@@ -475,14 +506,38 @@ static void d3d_submitted(int ok) {
     vr_xr_queue_unlock();
     if (rw == XR_SUCCESS && XR_SUCCEEDED(rr)) {
         c->released = 1;
-        c->rec = S.pending_rec;
+        c->rec = p->rec;
         c->at_ns = kern_now_ns();
-        if (S.pending_rec.stereo) S.last_stereo_ns = c->at_ns;
+        if (p->rec.stereo) S.last_stereo_ns = c->at_ns;
     } else {
         static int warned;
         if (warned++ < 10)
             rt_log("vr: swapchain image: acquire %s, wait %s, release %s", vr_xr_result(r), vr_xr_result(rw), vr_xr_result(rr));
     }
+}
+
+void vr_present_shot(void) { __atomic_store_n(&S.shot_burst, 4, __ATOMIC_RELEASE); }
+
+// Native stereo: a frame's left eye waits for its right eye, and both go into their swapchains together, under S.lock
+// (the XR thread holds it from vr_present_layers to xrEndFrame): released one at a time, the headset showed the eyes
+// from two game frames at a quarter of its frames (the right eye's copy comes a little after the left's), the time
+// between them doubling what moves again.
+static D3dPic held_l;
+static int held_on;
+static void d3d_submitted(int ok) {
+    if (!ok) return;
+    D3dPic p = {S.pending_sc, S.d3d_k, S.d3d_val, S.pending_rec};
+    int left = vr_native_stereo() && p.rec.stereo > 0 && p.rec.eye == 0 && p.sc == SC_LEFT;
+    plat_mutex_lock(&S.lock);
+    // A left eye followed by the next frame's left: its right eye never came (a drain in the frame left it one-eyed,
+    // about one race frame in 60). Shown alone, the left eye ran a frame ahead of the right one: the left eye seemed
+    // to jump. Dropped, both eyes keep the last pair a frame longer. MKW_VR_NS_LONE_LEFT=1 (a test): shown alone
+    static int lone = -1;
+    if (lone < 0) lone = rt_knob("VR_NS_LONE_LEFT", "0");
+    if (held_on && left && !lone) dbg_lost[4]++, held_on = 0;
+    if (held_on) d3d_deliver(&held_l), held_on = 0;   // with its right eye, or alone before a screen picture
+    if (left) held_l = p, held_on = 1;
+    else d3d_deliver(&p);
     plat_mutex_unlock(&S.lock);
 }
 
@@ -510,6 +565,110 @@ void vr_present_submitted(int ok) {
         if (S.pending_rec.stereo) S.last_stereo_ns = c->at_ns;
     } else if (XR_FAILED(r)) rt_log("vr: xrReleaseSwapchainImage failed: %s", vr_xr_result(r));
     plat_mutex_unlock(&S.lock);
+}
+
+// The in-game menu (F1, ui/menu) open: the present path's swapchain image (the picture with the menu drawn over it,
+// TRANSFER_SRC_OPTIMAL) scaled from its rectangle x, y, w, h into an image of the picture's size and format (the chains
+// keep their size), which goes to the virtual screen in place of this frame's eye; the layers show the screen while
+// it lasts. Present thread, in place of vr_present_record.
+void vr_present_record_menu(VkCommandBuffer cb, VkImage swap, int x, int y, int w, int h, VkFormat fmt, int pw, int ph) {
+    if (!vr_active() || !vr_xr.running || !swap || w <= 0 || h <= 0 || pw <= 0 || ph <= 0 || S.pending) return;
+    VkCtx *c = vk_ctx();
+    if (!c) return;
+    if (!S.M.img || S.M.w != (uint32_t)pw || S.M.h != (uint32_t)ph || S.M.f != fmt) {
+        vkDeviceWaitIdle(c->device);   // rare: the menu's first frame, a new picture size
+        if (S.M.img) vkDestroyImage(c->device, S.M.img, NULL), S.M.img = VK_NULL_HANDLE;
+        if (S.M.mem) vkFreeMemory(c->device, S.M.mem, NULL), S.M.mem = VK_NULL_HANDLE;
+        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = fmt,
+                                .extent = {(uint32_t)pw, (uint32_t)ph, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        if (vkCreateImage(c->device, &ci, NULL, &S.M.img) != VK_SUCCESS) return;
+        VkMemoryRequirements mr;
+        vkGetImageMemoryRequirements(c->device, S.M.img, &mr);
+        uint32_t type = UINT32_MAX;
+        for (uint32_t t = 0; t < c->mem_props.memoryTypeCount && type == UINT32_MAX; t++)
+            if ((mr.memoryTypeBits >> t & 1) && (c->mem_props.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                type = t;
+        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = type};
+        if (type == UINT32_MAX || vkAllocateMemory(c->device, &ai, NULL, &S.M.mem) != VK_SUCCESS ||
+            vkBindImageMemory(c->device, S.M.img, S.M.mem, 0) != VK_SUCCESS) {
+            vkDestroyImage(c->device, S.M.img, NULL), S.M.img = VK_NULL_HANDLE;
+            if (S.M.mem) vkFreeMemory(c->device, S.M.mem, NULL), S.M.mem = VK_NULL_HANDLE;
+            rt_log("vr: the menu's picture %dx%d could not be made", pw, ph);
+            return;
+        }
+        S.M.w = (uint32_t)pw, S.M.h = (uint32_t)ph, S.M.f = fmt;
+        rt_log("vr: the in-game menu goes to the virtual screen (%dx%d)", pw, ph);
+    }
+    barrier(cb, S.M.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkImageBlit rg = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{x, y, 0}, {x + w, y + h, 1}},
+                      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {pw, ph, 1}}};
+    vkCmdBlitImage(cb, swap, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, S.M.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg,
+                   VK_FILTER_LINEAR);
+    barrier(cb, S.M.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    S.force_screen = 1;
+    vr_present_record(cb, S.M.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fmt, 0, 0, pw, ph);
+    S.force_screen = 0;
+    S.menu_ns = kern_now_ns();
+}
+
+// Native stereo (vk_backend.c, MKW_VR_NATIVE_STEREO): the right eye's picture of a frame, drawn by the frame's second
+// replay, goes to its swapchain alone: no desktop blit and no flip, a command buffer of its own on the game's queue
+// (after the second replay's work in queue order). Present thread, after vr_present_begin.
+void vr_present_eye_only(VkImage src, VkFormat fmt, int w, int h, const int crop[4]) {
+    static VkCommandPool pool;
+    static VkCommandBuffer cbs[4];
+    static VkFence fences[4];
+    static unsigned slot;
+    static int up;
+    VkCtx *c = vk_ctx();
+    if (!c || !src || kern_now_ns() - S.menu_ns < 300000000ull) return;   // the menu on the screen: no eyes
+    if (!up) {
+        up = -1;
+        VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = c->gfx_family};
+        VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                          .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 4};
+        if (vkCreateCommandPool(c->device, &pi, NULL, &pool) != VK_SUCCESS) return;
+        ai.commandPool = pool;
+        if (vkAllocateCommandBuffers(c->device, &ai, cbs) != VK_SUCCESS) return;
+        for (int i = 0; i < 4; i++) {
+            VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
+            if (vkCreateFence(c->device, &fi, NULL, &fences[i]) != VK_SUCCESS) return;
+        }
+        up = 1;
+    }
+    if (up < 0) return;
+    int x = 0, y = 0, cw = w, ch = h;
+    if (crop && crop[2] > 0 && crop[3] > 0) x = crop[0], y = crop[1], cw = crop[2], ch = crop[3];
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x + cw > w) cw = w - x;
+    if (y + ch > h) ch = h - y;
+    unsigned k = slot++ % 4;
+    vkWaitForFences(c->device, 1, &fences[k], VK_TRUE, 1000000000ull);
+    vkResetFences(c->device, 1, &fences[k]);
+    VkCommandBuffer cb = cbs[k];
+    vkResetCommandBuffer(cb, 0);
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                   .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vkBeginCommandBuffer(cb, &bi);
+    vr_present_record(cb, src, VK_IMAGE_LAYOUT_GENERAL, fmt, x, y, cw, ch);
+    vkEndCommandBuffer(cb);
+    VkSemaphoreSubmitInfo sig;
+    uint32_t nsig = (uint32_t)vr_present_signal(&sig);
+    VkCommandBufferSubmitInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
+    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi,
+                        .signalSemaphoreInfoCount = nsig, .pSignalSemaphoreInfos = nsig ? &sig : NULL};
+    vk_queue_lock();
+    VkResult r = vkQueueSubmit2(c->gfx_queue, 1, &si, fences[k]);
+    vk_queue_unlock();
+    if (r != VK_SUCCESS) rt_log("vr: right eye copy submit failed (%d)", (int)r);
+    vr_present_submitted(r == VK_SUCCESS);
 }
 
 // The virtual screen: the picture on a quad in front of the recentred head, at MKW_VR_SCREEN_DISTANCE, as wide as
@@ -636,13 +795,25 @@ int vr_present_layers(const XrCompositionLayerBaseHeader **layers, XrTime t) {
     plat_mutex_lock(&S.lock);   // until vr_present_layers_done
     uint64_t now = kern_now_ns();
     Chain *l = &S.ch[SC_LEFT], *r = &S.ch[SC_RIGHT];
-    int eyes = l->sc && r->sc && l->released && r->released && now - S.last_stereo_ns < 1000000000ull;
+    int eyes = l->sc && r->sc && l->released && r->released && now - S.last_stereo_ns < 1000000000ull &&
+               now - S.menu_ns > 300000000ull;   // the in-game menu open: the screen
     if (eyes) {
         for (int e = 0; e < 2; e++) {
             Chain *c = &S.ch[e];
             S.views[e] = (XrCompositionLayerProjectionView){.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW,
                                                             .pose = c->rec.pose, .fov = c->rec.fov,
                                                             .subImage = {c->sc, {{0, 0}, {(int32_t)c->w, (int32_t)c->h}}, 0}};
+        }
+        {   // which game frames the two eyes show at each headset frame (native stereo: the same one, but for the
+            // right eye's copy coming a little after the left's)
+            static unsigned n, same, one, more;
+            uint64_t fl = l->rec.frame & ~VR_FRAME_EYE2, fr = r->rec.frame & ~VR_FRAME_EYE2;
+            uint64_t d = fl > fr ? fl - fr : fr - fl;
+            n++, same += d == 0, one += d == 1, more += d > 1;
+            if (n == 600) {
+                rt_log("vr: layers over 600 headset frames: both eyes from the same game frame %u, one apart %u, more %u", same, one, more);
+                n = same = one = more = 0;
+            }
         }
         S.proj = (XrCompositionLayerProjection){.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION, .space = vr_xr_app_space(),
                                                 .viewCount = 2, .views = S.views};

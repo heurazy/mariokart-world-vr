@@ -37,7 +37,8 @@
 
 #define WEAK __attribute__((weak))
 
-typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value, posted; } PresentJob;
+// eye2: native stereo's right eye (vr_present_eye_only): no blit, no flip, only the eye's copy and the timeline value
+typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4], eye2; uint64_t frame, at, queued, value, posted; } PresentJob;
 // How long the replay's submissions waited in vk_present_drain, for the present thread's periodic line.
 static uint64_t drain_ns, drain_max_ns;
 static uint32_t drain_calls, drain_long;   // drain_long: waits over 0.5 ms
@@ -251,6 +252,18 @@ static void present_main(void *arg) {
         busy = 1;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
+        if (j.eye2) {   // native stereo: the right eye's picture to its swapchain, then the value queued for it
+            vr_present_begin(j.frame | VR_FRAME_EYE2);
+            vr_present_eye_only(j.image, j.format, j.w, j.h, j.has_crop ? j.crop : NULL);
+            uint64_t f = vk_sync_submit(NULL, 0);
+            if (j.value && f != j.value)
+                rt_fatal("vk: the right eye of frame %llu signalled %llu, queued as %llu", (unsigned long long)j.frame,
+                         (unsigned long long)f, (unsigned long long)j.value);
+            plat_mutex_lock(&pl);
+            busy = 0;
+            plat_cond_broadcast(&pcv);
+            continue;
+        }
         if (flight_on) vk_thumbs_frame(j.frame);
         // Frame generation (vk_framegen.c): the made frames and the game's, all blitted now, each presented below at
         // its time; the blits read only frame generation's own images, written in queue order before them
@@ -337,7 +350,13 @@ static void present_main(void *arg) {
             uint64_t q = vk_present_flip_time(target);
             if (q) target = q;
         }
-        wait_until(target);
+        // VR: the headset paces the pictures (its own frame loop) and the window is a mirror: waiting here for the
+        // window's slot held the right eye's job behind it, so the replay waited for this thread 13-15 ms a frame in
+        // the headset (its next present, and the frame's releases, wait for the right eye's copy) and the right eye
+        // reached its swapchain up to a frame late: a frame that ran late then stalled the next ones (freezes)
+        static int vr_nowait = -1;
+        if (vr_nowait < 0) vr_nowait = rt_knob("VR_PRESENT_NOWAIT", "1");
+        if (!(vr_nowait && vr_active())) wait_until(target);
         uint64_t t1 = kern_now_ns();
         uint64_t pid = vk_rfx_present_start(j.frame);   // Reflex: the game frame's present carries its id
         if (!pid) pid = vk_present_game_id(j.frame);   // (or the vblank phase's measure does)
@@ -432,6 +451,35 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
     if (rdoc_active()) { vk_present_drain(); rdoc_after_present(frame); }
 }
 
+// Native stereo: the right eye's present of the frame (the replay thread, after the frame's second replay): sealed for
+// VR and handed to the present thread, which copies it into the right eye's swapchain and signals value.
+static void present_eye2(const tex_t *t, const int crop[4], uint64_t frame, uint64_t value) {
+    vr_frame_seal_eye2(frame);
+    const VkTexImage *img = vk_texture_get(t);
+    if (!img || !(img->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
+        vk_present_drain();
+        uint64_t f = vk_sync_submit(NULL, 0);
+        if (f != value) rt_fatal("vk: skipped right eye signalled %llu, queued as %llu", (unsigned long long)f, (unsigned long long)value);
+        return;
+    }
+    PresentJob j = {.image = img->image, .format = img->format, .w = (int)img->width, .h = (int)img->height, .frame = frame,
+                    .value = value, .eye2 = 1};
+    if (crop) {
+        j.has_crop = 1;
+        for (int i = 0; i < 4; i++) j.crop[i] = crop[i];
+    }
+    vk_upload_flush(0);
+    plat_mutex_lock(&pl);
+    if (!present_thread && !(present_thread = plat_thread_new(present_main, NULL, "vk present")))
+        rt_fatal("vk: cannot start the present thread");
+    while (pending) plat_cond_wait(&pcv, &pl);
+    j.posted = kern_now_ns();
+    job = j;
+    pending = 1;
+    plat_cond_broadcast(&pcv);
+    plat_mutex_unlock(&pl);
+}
+
 // ---- Asynchronous replay
 enum { RI_SUBMIT, RI_PRESENT, RI_RELEASE, RI_TEXREG, RI_SAMPREG };
 // A held submission (submit_held): its handles once held_fill gave them (ready, under rl). The replay thread frees it.
@@ -447,6 +495,9 @@ typedef struct {
     int id;             // RI_TEXREG, RI_SAMPREG: the slot
     uint32_t reg_at;    // RI_SUBMIT with MKW_REG_LATE: the texture registrations made before it (vk_tex_reg_limit)
     uint64_t frame_at;  // RI_SUBMIT: game_frames when it was queued (replay_lag_note)
+    int nextra;         // RI_PRESENT, native stereo: the values reserved after its own (the frame's submissions again
+                        // and the right eye's present), 0 none
+    int stereo2;        // RI_PRESENT (vk_be_present): native stereo is on (the replay knows whether the frame was an eye's)
 } ReplayItem;
 #define RQ_CAP 8192   // a frame queues 1 submit and 1 present, up to a few hundred releases and, with
                      // MKW_REG_QUEUED, its texture and sampler registrations
@@ -460,6 +511,11 @@ static PlatMutex rl = PLAT_MUTEX_INIT;
 static PlatCond rcv = PLAT_COND_INIT;   // item queued, item taken, item done
 static ReplayItem rq[RQ_CAP];
 static int rq_head, rq_n, r_busy, r_started;
+// Native stereo (MKW_VR_NATIVE_STEREO, under rl): the submissions queued since the last present, a drain since it (the
+// frame's work cannot be replayed again: the guest may have taken memory back), and a drain's request that the replay
+// thread let go of what it keeps for the second replay
+static int q_subs, q_drained, r_flush;
+static uint64_t r_ns_drained;   // frames left one-eyed by a drain (logged by ns_second)
 static uint64_t r_presents_queued, r_presents_done, r_submit_done, game_frames;
 
 // The id of the frame the game thread is about to simulate: the number its present will get (vk_be_present).
@@ -558,6 +614,125 @@ static void replay_lag_note(const ReplayItem *it) {
     }
 }
 
+// Native stereo (MKW_VR_NATIVE_STEREO, runtime/vr/vr_cam.c): each race frame drawn twice, both eyes from one game
+// frame, instead of one eye a frame (the eyes then 1/60 s apart: near things doubled at speed). The game's thread
+// turns its camera to the head's centre; the replay records the frame's submissions for the left eye as always, and at
+// the frame's present records them all again for the right eye (vr_cam_pass: the GPU patch turns the camera block from
+// the head's centre to the eye), then presents that picture to the right eye's swapchain alone (present_eye2). The
+// timeline values of the second replay are reserved behind the present's own when it is queued (replay_enqueue), so
+// every submission still signals the value it was queued with. Until the present, the frame's handle copies are kept
+// (r_submit_done waits) and its texture releases wait too; a drain in the frame (the guest taking memory back) lets
+// them go and the frame stays one-eyed. Replay thread only.
+#define NS_MAX 128
+// take: the first's snapshot; cap: its command buffers and camera patches, for the second run (vk_ns.c)
+typedef struct { uint64_t *h; int n; uint32_t reg_at; uint64_t submit_no; void *take; VkNsCap *cap; } NsSub;
+static NsSub ns_sub[NS_MAX];
+static int ns_n, ns_over, ns_have_done, ns_win;   // ns_win: the frame's values kept (vk_ns_window_open)
+static uint64_t ns_rs_frames;
+static uint64_t ns_done_no;
+static const tex_t **ns_rel;
+static int ns_reln, ns_relcap;
+static uint64_t ns_frames, ns_skipped, ns_subs, ns_ns;
+static int ns_on(void) {
+    static int on = -1;
+    if (on < 0) on = gfx_replay_async() && rt_knob("VR_NATIVE_STEREO", "1");
+    return on && vr_native_stereo();
+}
+// What the second replay kept, let go: handle copies freed, releases made, the replayed count published.
+static void ns_flush(void) {
+    for (int i = 0; i < ns_n; i++) free(ns_sub[i].h), vk_usnap_take_drop(ns_sub[i].take), vk_ns_cap_free(ns_sub[i].cap);
+    ns_n = 0, ns_over = 0;
+    if (ns_win) vk_ns_window_close(UINT64_MAX, 0), ns_win = 0;   // not drawn again: what it kept goes
+    if (ns_reln) vk_present_drain();
+    for (int i = 0; i < ns_reln; i++) vk_texture_release(ns_rel[i]), free((void *)ns_rel[i]);
+    ns_reln = 0;
+    if (ns_have_done) {
+        plat_mutex_lock(&rl);
+        if (ns_done_no > r_submit_done) r_submit_done = ns_done_no;
+        plat_mutex_unlock(&rl);
+        ns_have_done = 0;
+    }
+}
+// At the frame's present, after the left eye's: the frame's submissions again for the right eye, and its present.
+// extra values were reserved: one per submission kept and the right eye's present. Anything else (submissions not
+// kept) signals them empty and the right eye keeps its last picture.
+// ns_seg: the resubmission's parts summed (the right eye's rows, the wait for the left picture's copy, the submits, its
+// present), for the 600-frame line
+static uint64_t ns_seg[4];
+
+static void ns_second(const ReplayItem *it, uint64_t frame) {
+    uint64_t v = it->value;
+    // (only a frame whose first replay drew the left eye: the loading and menu pictures go to the virtual screen once)
+    int rs = ns_win;
+    for (int i = 0; i < ns_n && rs; i++) rs = ns_sub[i].cap != NULL;
+    if (rs && !ns_over && it->nextra == ns_n + 1 && vr_frame_was_stereo(frame)) {
+        // the left eye's command buffers again, after the right eye's rows of the camera blocks are in the snapshots
+        extern void vk_tmp_vr_right(const VkNsCap *c, const void *take);
+        uint64_t t0 = kern_now_ns();
+        vk_ns_stage_begin();
+        vr_cam_pass(1);
+        for (int i = 0; i < ns_n; i++) vk_tmp_vr_right(ns_sub[i].cap, ns_sub[i].take);
+        vr_cam_pass(0);
+        uint64_t t1 = kern_now_ns();
+        vk_present_drain();   // the left eye's picture is copied before the second run draws over it
+        uint64_t t2 = kern_now_ns();
+        VkCommandBuffer pre = vk_ns_stage_cb();
+        for (int i = 0; i < ns_n; i++) {
+            const VkCommandBuffer *cbs;
+            int n = vk_ns_cap_cbs(ns_sub[i].cap, &cbs);
+            VkCommandBuffer one[129], *l = one;
+            if (n + 1 > 129 && !(l = malloc(sizeof *l * (size_t)(n + 1)))) rt_fatal("vk: out of memory (right eye)");
+            int k = 0;
+            if (!i && pre) l[k++] = pre;
+            for (int m = 0; m < n; m++) l[k++] = cbs[m];
+            uint64_t f = vk_sync_resubmit(l, k);
+            if (l != one) free(l);
+            if (f != ++v) rt_fatal("vk: right eye's run signalled %llu, queued as %llu", (unsigned long long)f, (unsigned long long)v);
+            if (!i && pre) vk_ns_stage_sent(f);
+            vk_ns_rewrites(ns_sub[i].cap, f);
+        }
+        vk_ns_window_close(it->value, v), ns_win = 0;   // kept until the right eye's last value
+        uint64_t t3 = kern_now_ns();
+        present_eye2(it->tex, it->has_crop ? it->crop : NULL, frame, ++v);
+        uint64_t t4 = kern_now_ns();
+        ns_seg[0] += t1 - t0, ns_seg[1] += t2 - t1, ns_seg[2] += t3 - t2, ns_seg[3] += t4 - t3;
+        ns_frames++, ns_subs += (uint64_t)ns_n, ns_ns += t4 - t0, ns_rs_frames++;
+    } else if (!ns_over && it->nextra == ns_n + 1 && vr_frame_was_stereo(frame)) {
+        if (ns_win) vk_ns_window_close(UINT64_MAX, 0), ns_win = 0;   // recorded again: nothing to keep
+        uint64_t t0 = kern_now_ns();
+        vr_cam_pass(1);
+        for (int i = 0; i < ns_n; i++) {
+            __atomic_store_n(&vk_replay_submit, ns_sub[i].submit_no, __ATOMIC_RELAXED);
+            vk_tex_reg_limit = ns_sub[i].reg_at;
+            vk_usnap_take_use(ns_sub[i].take);   // the uniform blocks as the first replay found them
+            ns_sub[i].take = NULL;
+            uint64_t f = submit_sync(ns_sub[i].h, ns_sub[i].n);
+            vk_usnap_take_use(NULL);
+            vk_tex_reg_limit = 0;
+            if (f != ++v) rt_fatal("vk: right eye's submission signalled %llu, queued as %llu", (unsigned long long)f, (unsigned long long)v);
+        }
+        vr_cam_pass(0);
+        present_eye2(it->tex, it->has_crop ? it->crop : NULL, frame, ++v);
+        ns_frames++, ns_subs += (uint64_t)ns_n, ns_ns += kern_now_ns() - t0;
+    } else {
+        vk_present_drain();
+        for (int i = 0; i < it->nextra; i++) {
+            uint64_t f = vk_sync_submit(NULL, 0);
+            if (f != ++v) rt_fatal("vk: right eye's empty value signalled %llu, queued as %llu", (unsigned long long)f, (unsigned long long)v);
+        }
+        ns_skipped++;
+    }
+    if ((ns_frames + ns_skipped) % 600 == 0)
+        rt_log("vk: native stereo: %llu frames drawn twice (%.1f submissions, second replay %.2f ms each; %llu by "
+               "resubmission), %llu not (menus, loading), %llu one-eyed after a drain", (unsigned long long)ns_frames,
+               ns_frames ? (double)ns_subs / ns_frames : 0.0, ns_frames ? ns_ns / 1e6 / ns_frames : 0.0,
+               (unsigned long long)ns_rs_frames, (unsigned long long)ns_skipped, (unsigned long long)r_ns_drained);
+    if ((ns_frames + ns_skipped) % 600 == 0 && ns_rs_frames)
+        rt_log("vk: native stereo resubmission per frame: rows %.2f ms, left picture's copy %.2f ms, submits %.2f ms, "
+               "present %.2f ms", ns_seg[0] / 1e6 / ns_rs_frames, ns_seg[1] / 1e6 / ns_rs_frames,
+               ns_seg[2] / 1e6 / ns_rs_frames, ns_seg[3] / 1e6 / ns_rs_frames);
+}
+
 static void replay_main(void *arg) {
     (void)arg;
     perf_replay_thread();
@@ -568,8 +743,17 @@ static void replay_main(void *arg) {
     for (;;) {
         int64_t w0 = vk_tl_on() > 0 ? (int64_t)plat_now_ns() : 0;
         uint64_t i0 = cpuctr_on() && !rq_n ? kern_now_ns() : 0;
-        while (!rq_n) plat_cond_wait(&rcv, &rl);
+        while (!rq_n && !r_flush) plat_cond_wait(&rcv, &rl);
         if (i0) cpuctr_add(CPUCTR_REPLAY_OUT, CPUCTR_WAIT, kern_now_ns() - i0);   // MKW_CPU_COUNTERS: no work
+        if (!rq_n) {   // a drain: what native stereo kept goes (replay_drain waits for it)
+            r_busy = 1;
+            plat_mutex_unlock(&rl);
+            ns_flush();
+            plat_mutex_lock(&rl);
+            r_flush = 0, r_busy = 0;
+            plat_cond_broadcast(&rcv);
+            continue;
+        }
         int64_t w1 = w0 ? (int64_t)plat_now_ns() : 0;
         if (w0) vk_tl_replay_time(VK_TL_IDLE, w1 - w0);
         ReplayItem it = rq[rq_head];
@@ -597,19 +781,38 @@ static void replay_main(void *arg) {
             vk_tl_replay(it.value, 0);
             vk_tex_reg_limit = it.reg_at;
             replay_lag_note(&it);
+            int keep = ns_on() && ns_n < NS_MAX;
+            vk_usnap_capture_next(keep);   // its uniform snapshot kept for the right eye
+            // its command buffers too, for the right eye's run (MKW_VR_NS_RESUBMIT): from the frame's first submission
+            if (keep && !ns_n && vk_ns_resubmit_on()) ns_win = vk_ns_window_open(it.value);
+            int rs = keep && ns_win;
+            if (rs) vk_ns_cap_begin();
             vk_usnap_take_use(it.take);
             uint64_t f = submit_sync(it.h, it.n);
+            VkNsCap *cap = rs ? vk_ns_cap_end() : NULL;
+            vk_usnap_capture_next(0);
+            void *take2 = vk_usnap_captured();
             vk_usnap_take_use(NULL);   // frees it if the recording did not begin with it
             vk_tex_reg_limit = 0;
             vk_tl_replay(it.value, 1);
             if (f != it.value)
                 rt_fatal("vk: replayed submission signalled %llu, queued as %llu", (unsigned long long)f,
                          (unsigned long long)it.value);
-            free(it.h);
+            if (ns_on()) {   // kept for the frame's second replay
+                if (ns_n < NS_MAX) ns_sub[ns_n++] = (NsSub){it.h, it.n, it.reg_at, it.submit_no, take2, cap};
+                else free(it.h), vk_usnap_take_drop(take2), vk_ns_cap_free(cap), ns_over = 1;
+                ns_done_no = done_no, ns_have_done = 1;
+            } else free(it.h), vk_usnap_take_drop(take2), vk_ns_cap_free(cap);
         } else if (it.kind == RI_RELEASE) {
-            vk_present_drain();
-            vk_texture_release(it.tex);
-            free((void *)it.tex);
+            if (ns_on()) {   // after the frame's second replay
+                if (ns_reln == ns_relcap && !(ns_rel = realloc(ns_rel, sizeof *ns_rel * (size_t)(ns_relcap = ns_relcap ? ns_relcap * 2 : 256))))
+                    rt_fatal("vk: out of memory (native stereo releases)");
+                ns_rel[ns_reln++] = it.tex;
+            } else {
+                vk_present_drain();
+                vk_texture_release(it.tex);
+                free((void *)it.tex);
+            }
         } else if (it.kind == RI_TEXREG) {
             vk_texture_register(it.id, it.tex, it.reg);
             free((void *)it.tex), free(it.reg);
@@ -623,13 +826,15 @@ static void replay_main(void *arg) {
             vk_tex_timing_frame(frame);
             present_image(it.tex, it.has_crop ? it.crop : NULL, it.at, it.queued, frame, it.value);
             vk_tl_present(it.value, frame);
+            if (it.nextra) ns_second(&it, frame);
+            if (ns_n || ns_reln || ns_have_done) ns_flush();
         }
         if (w0) vk_tl_replay_time(it.kind == RI_SUBMIT ? VK_TL_SUBMIT : it.kind == RI_RELEASE ? VK_TL_RELEASE
                                   : it.kind == RI_PRESENT ? VK_TL_PRESENT : VK_TL_REG, (int64_t)plat_now_ns() - w1);
         plat_mutex_lock(&rl);
         // Only presents count: a release counted as one let the frame bound (vk_be_present) pass while the replay was
         // still a frame or more behind (a frame queues up to a few hundred releases).
-        if (it.kind == RI_SUBMIT) r_submit_done = done_no;
+        if (it.kind == RI_SUBMIT && !ns_have_done) r_submit_done = done_no;
         else if (it.kind == RI_PRESENT) r_presents_done++, simtrace("rp", r_presents_done, 0, 0);   // MKW_SIMTRACE
         r_busy = 0;
         plat_cond_broadcast(&rcv);
@@ -678,6 +883,16 @@ static uint64_t replay_enqueue(ReplayItem *it) {
         core_back_unlocked(&away);
     }
     it->value = it->kind == RI_SUBMIT || it->kind == RI_PRESENT ? vk_sync_reserve() : 0;   // the others signal nothing
+    if (it->kind == RI_SUBMIT) q_subs++;
+    if (it->kind == RI_PRESENT) {   // native stereo: the second replay's values, right behind the present's
+        // (whether the frame was drawn for the eyes is known at its replay: values for a frame that was not are
+        // signalled empty. The game's camera and its present are not in step frame for frame: decided here from the
+        // camera, a sixth of the race frames went one-eyed, the right eye showing an older picture)
+        it->nextra = it->stereo2 && !q_drained && q_subs > 0 && q_subs <= NS_MAX ? q_subs + 1 : 0;
+        if (it->stereo2 && q_drained) r_ns_drained++;
+        for (int i = 0; i < it->nextra; i++) vk_sync_reserve();
+        q_subs = 0, q_drained = 0;
+    }
     if (it->kind == RI_SUBMIT && reg_late()) it->reg_at = vk_texture_reg_serial();
     if (it->kind == RI_SUBMIT) vk_tl_sub(it->value);   // before the replay thread can take it
     if (it->kind == RI_SUBMIT) it->queued = plat_now_ns(), it->frame_at = game_frames;
@@ -695,11 +910,13 @@ static void replay_drain(int why) {
     plat_mutex_lock(&rl);
     hd_drains += (uint64_t)let_go;
     dr_calls[why]++, dr_tcalls[why]++;
-    if (rq_n || r_busy) {
+    q_drained = 1;
+    if (r_started && vr_active()) r_flush = 1, plat_cond_broadcast(&rcv);   // native stereo lets go of its frame
+    if (rq_n || r_busy || r_flush) {
         uint64_t p0 = perf_begin();
         int away = core_away_unlocked();
         simtrace("wb", r_presents_queued, 4, (uint64_t)why);   // MKW_SIMTRACE: 4, a drain (everything queued replayed)
-        while (rq_n || r_busy) plat_cond_wait(&rcv, &rl);
+        while (rq_n || r_busy || r_flush) plat_cond_wait(&rcv, &rl);
         simtrace("we", r_presents_queued, 4, (uint64_t)why);
         wait_counted(why, p0);
         core_back_unlocked(&away);
@@ -774,7 +991,8 @@ static void vk_be_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     uint64_t frame = ++game_frames;
     perf_present(frame);
     if (frame % 1800 == 0) replay_log(frame, 0);
-    ReplayItem it = {.kind = RI_PRESENT, .tex = t, .at = at_ns, .queued = kern_now_ns()};
+    ReplayItem it = {.kind = RI_PRESENT, .tex = t, .at = at_ns, .queued = kern_now_ns(),
+                     .stereo2 = vr_native_stereo()};
     if (crop) {
         it.has_crop = 1;
         for (int i = 0; i < 4; i++) it.crop[i] = crop[i];

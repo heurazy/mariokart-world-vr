@@ -23,6 +23,7 @@
 #include "hacks.h"
 #include "host.h"
 #include "version.h"
+#include "vr.h"
 
 #define FRAME_FIXED 0x210                         // frame object: fixed interval, 0 = the game picks
 #define FRAME_INTERVAL 0x214                      // frame object: the interval of this frame
@@ -112,8 +113,13 @@ int frame_logic_hz_set(void) {
 // the environment or the menu says. A fixed rate the PC does not hold runs the race in slow motion, since each frame
 // advances its interval and no more (#442, #446: 60 forced on 20-25 ms frames); in a session the plugin keeps fair
 // that player falls behind the others, while auto keeps 1.00x down to 15 fps. Logged when the lock overrides a value.
+// VR (MKW_VR) with MKW_FPS unset: 60. Auto's whole intervals and the game's own 1-or-2 a frame move the world by
+// uneven steps, which the headset shows as judder, and one 130 ms frame mid-race put auto at 4 (15 fps) for ~8 s; at
+// 60 the VR race held 60.0 fps at 1.00x (Ryzen 5 7500F, RTX 5070, both eyes drawn, 05/12/2026).
 static const char *fps_setting(void) {
     const char *v = cfg_value("MKW_FPS");
+    const char *set = cfg_get("MKW_FPS");
+    if ((!set || !*set) && vr_wanted()) v = "60";
     static int told;
     int over = hacks_locked() && strcmp(v, "auto");
     if (over != told) {

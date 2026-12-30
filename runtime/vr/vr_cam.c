@@ -414,8 +414,11 @@ static void write_camera(float *b, int rows, const Mats *m, XrFovf fov) {
 static int eye_transform(const XrView v[2], int eye, double E[16]) {
     // The eye = the head's centre (the eyes' midpoint; the origin when the head's position is off: rotation only)
     // plus its own offset from that centre, scaled by MKW_VR_IPD_SCALE.
-    XrPosef pose = v[eye].pose;
-    const XrVector3f *a = &v[0].pose.position, *bb = &v[1].pose.position, *e = &v[eye].pose.position;
+    // eye -1: the head's centre itself (native stereo's camera; the left eye's orientation)
+    XrPosef pose = v[eye < 0 ? 0 : eye].pose;
+    const XrVector3f *a = &v[0].pose.position, *bb = &v[1].pose.position;
+    XrVector3f mid = {(a->x + bb->x) / 2, (a->y + bb->y) / 2, (a->z + bb->z) / 2};
+    const XrVector3f *e = eye < 0 ? &mid : &v[eye].pose.position;
     float c[3] = {(a->x + bb->x) / 2, (a->y + bb->y) / 2, (a->z + bb->z) / 2};
     float base[3] = {0, 0, 0};
     if (vr_cfg.follow_height) base[0] = c[0], base[1] = c[1], base[2] = c[2];
@@ -435,7 +438,9 @@ static int eye_transform(const XrView v[2], int eye, double E[16]) {
 // then only gives the eye's projection. Other cameras (the menus) keep the GPU path.
 #define CPU_RING 8
 static struct {
-    struct { float V[12], Vo[12]; VrFrameRec rec; uint64_t at; } ring[CPU_RING];   // Vo: the game's own view
+    // Vo: the game's own view. Native stereo: V is the head centre's, recs the eyes' records and rel the eyes' views
+    // from the head centre's (eye_transform(eye) * eye_transform(centre)^-1), for the GPU patch of each replay
+    struct { float V[12], Vo[12], IV0[4]; VrFrameRec rec, recs[2]; double rel[2][16]; int native; uint64_t at; } ring[CPU_RING];
     uint64_t n, matched, missed, last_ns, menu;
     int on, source;
     float last_w[12], last_o[12];   // the view last written into the player camera, and the game's it replaced
@@ -443,6 +448,16 @@ static struct {
     float cull_fov;   // the race camera's vertical FOV that holds both eyes' views and the margin (radians; 0 not yet)
     float ipd;        // metres between the eyes
 } K = {.on = -1};
+
+// Native stereo (vk_backend.c): the eye of the replay now recording, and the second replays' sealed records.
+static volatile int pass_eye;
+static VrFrameRec ring2[16];
+int vr_native_stereo(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("VR_NATIVE_STEREO", "1");
+    return on && vr_active() && vr_cfg.stereo;
+}
+void vr_cam_pass(int eye) { pass_eye = eye; }
 
 // The game's culling (and its shadow cascades, level of detail) uses the race camera's symmetric frustum; the headset's
 // picture is each eye's field of view (picture_fov, off centre). With the head on the game camera (vr_cam_cpu_view) the
@@ -510,9 +525,10 @@ void vr_cam_cpu_view(float *m, float *src, float aspect) {
     if (!vr_xr_locate_eyes(v)) return;
     plat_mutex_lock(&C.lock);
     cull_fit(v, aspect > 0.1f && aspect < 10 ? aspect : 16.0f / 9);
-    int eye = (int)(K.n & 1);
+    int nat = vr_native_stereo();
+    int eye = nat ? 0 : (int)(K.n & 1);
     double E[16], V[16], Vn[16];
-    if (!eye_transform(v, eye, E)) goto out;
+    if (!eye_transform(v, nat ? -1 : eye, E)) goto out;
     // The game's view: the entry's, copied from the player camera's (src). When the game left the one written there
     // last frame (it did not compute it again), the game's own is the one that one replaced, not a turned one turned
     // again.
@@ -524,7 +540,7 @@ void vr_cam_cpu_view(float *m, float *src, float aspect) {
         if (same) memcpy(o, K.last_o, sizeof o);
     }
     for (int k = 0; k < 16; k++) V[k] = k < 12 ? o[k] : (k == 15);
-    level_view(V);
+    if (!vr_fp_view(V)) level_view(V);   // first person: the driver's seat in place of the game's camera
     mul4(E, V, Vn);
     {
         int i = (int)(K.n % CPU_RING);
@@ -537,6 +553,25 @@ void vr_cam_cpu_view(float *m, float *src, float aspect) {
         XrFovf f = picture_fov(v[eye].fov, aspect > 0.1f && aspect < 10 ? aspect : 16.0f / 9);
         K.ring[i].rec = (VrFrameRec){.stereo = 1, .eye = eye, .pose = v[eye].pose, .fov = f};
         memcpy(K.ring[i].rec.view, m, sizeof K.ring[i].rec.view);
+        K.ring[i].native = 0;
+        double T[16];
+        if (nat && inv4(E, T)) {   // each eye's view from the head centre's, and its record
+            int ok = 1;
+            for (int e = 0; e < 2 && ok; e++) {
+                double Ee[16], Ve[16];
+                if (!(ok = eye_transform(v, e, Ee))) break;
+                mul4(Ee, T, K.ring[i].rel[e]);
+                mul4(Ee, V, Ve);
+                XrFovf fe = picture_fov(v[e].fov, aspect > 0.1f && aspect < 10 ? aspect : 16.0f / 9);
+                K.ring[i].recs[e] = (VrFrameRec){.stereo = 1, .eye = e, .pose = v[e].pose, .fov = fe};
+                for (int k = 0; k < 12; k++) K.ring[i].recs[e].view[k] = (float)Ve[k];
+            }
+            double IV[16];
+            if (ok && inv4(Vn, IV)) {
+                for (int k = 0; k < 4; k++) K.ring[i].IV0[k] = (float)IV[k];
+                K.ring[i].native = 1, K.ring[i].rec = K.ring[i].recs[0];
+            }
+        }
         K.ring[i].at = ++K.n;
         K.last_ns = plat_now_ns();
     }
@@ -564,6 +599,17 @@ static int cpu_view_of(const float *b) {
     return best;
 }
 
+// Native stereo: a block's view rows (at `row`) back to the head centre's view they were made from, when they are close
+// to a native CPU view without being it. The game's GPU copies of the camera block reach guest memory again (written
+// back), so a later submission's snapshot can hold a block already turned for an eye; turned again, its view sat half
+// the eyes' distance further out (one copy of the camera block per pass drawn from a third place, the karts smeared in
+// the left eye). In the alternate-eye mode the turn on the GPU is the identity and this changes nothing.
+static void raw_view(float *b, int row) {
+    int ci = cpu_view_of(b + row * 4);
+    if (ci >= 0 && K.ring[ci].native)
+        for (int k = 0; k < 12; k++) b[row * 4 + k] = K.ring[ci].V[k];
+}
+
 // The frame's eye, once: its pose now (predicted), its transform and projection.
 static int choose_eye(const float *b) {
     double P[16];
@@ -577,8 +623,17 @@ static int choose_eye(const float *b) {
         K.matched++;
         for (int k = 0; k < 12; k++) C.orig_V[k] = K.ring[ci].Vo[k];
         C.orig_ok = 1;
-        for (int k = 0; k < 16; k++) C.E[k] = (k % 5 == 0);
-        C.cur = K.ring[ci].rec;
+        int pe = pass_eye;
+        if (K.ring[ci].native && (pe == 0 || pe == 1)) {   // native stereo: the head centre's view, turned to this eye
+            static int same = -1;   // MKW_VR_NS_SAMEEYE=1 (a test): the second replay drawn with the left eye's camera
+            if (same < 0) same = rt_knob("VR_NS_SAMEEYE", "0");
+            memcpy(C.E, K.ring[ci].rel[same ? 0 : pe], sizeof C.E);
+            C.cur = K.ring[ci].recs[pe];
+            if (same) C.cur.fov = K.ring[ci].recs[0].fov;
+        } else {
+            for (int k = 0; k < 16; k++) C.E[k] = (k % 5 == 0);
+            C.cur = K.ring[ci].rec;
+        }
         projection(P, C.cur.fov, C.Pn);
         C.have = 1, C.cpu_frame = 1;
         return 1;
@@ -645,6 +700,7 @@ void vr_cam_patch(uint64_t addr, uint64_t size, uint32_t pass_w, uint32_t pass_h
         else C.pos_set = 2;   // tried
     }
     if (!patching || C.flat) goto out;
+    raw_view(b, 0);
     double P[16];
     rows_of(b, 7, 4, P);
     if (!is_main) {
@@ -671,6 +727,7 @@ void vr_cam_patch(uint64_t addr, uint64_t size, uint32_t pass_w, uint32_t pass_h
         for (int k = 0; k < 12; k++) C.main_V[k] = b[k];
         memcpy(C.main_P, P, sizeof P);
         C.main_V_ok = C.main_P_ok = 1;
+
         C.n_main++;
         if (!C.frozen) learn(b);
         extern int vr_cam_scan_on(void);
@@ -683,6 +740,7 @@ void vr_cam_patch(uint64_t addr, uint64_t size, uint32_t pass_w, uint32_t pass_h
                 rt_log("vr: camscan camera row %2d: %12.5f %12.5f %12.5f %12.5f", r, b[r * 4], b[r * 4 + 1], b[r * 4 + 2], b[r * 4 + 3]);
         }
     }
+    raw_view(b, 21);   // the previous view: the last frame's head centre
     if (!C.have && !choose_eye(b)) goto out;
     C.eye_fov[C.cur.eye & 1] = C.cur.fov, C.eye_fov_ok[C.cur.eye & 1] = 1;
     if (is_main && !is_eye_proj(P)) {
@@ -789,19 +847,27 @@ static void fx_learn(const float *b) {
                 rt_log("vr: effects view row %d holds the %s%s", row, kind_name[k], t ? " (transposed)" : "");
             }
     }
+    // a view or view-projection is what tells the main camera's copies from the others': without one nothing is
+    // rewritten (each copy counted as another camera's, under the camera's lock), so it is learnt again, as with none
+    int checkable = 0;
+    for (int s2 = 0; s2 < F.nslots; s2++) checkable |= F.slots[s2].kind == K_V3 || F.slots[s2].kind == K_VP;
+    if (!checkable) F.nslots = 0;
     F.frozen = 1;
     rt_log("vr: effects view: %d slots rewritten per eye (projection at row %d), learnt from %u copies", F.nslots,
            F.p_row, F.samples);
 }
 
-void vr_cam_patch_fx(uint64_t size, uint32_t pass_w, uint32_t pass_h, uint8_t *map, uint8_t *host, uint64_t serial);
-void vr_cam_patch_fx(uint64_t size, uint32_t pass_w, uint32_t pass_h, uint8_t *map, uint8_t *host, uint64_t serial) {
+// Returns 0 when the block is to be looked at again at its next binding (the frame's main view not met yet, or the
+// slots still being learnt), else 1: the replay looks at a block once per snapshot (vk_temporal.c vr_copy_memo).
+int vr_cam_patch_fx(uint64_t size, uint32_t pass_w, uint32_t pass_h, uint8_t *map, uint8_t *host, uint64_t serial);
+int vr_cam_patch_fx(uint64_t size, uint32_t pass_w, uint32_t pass_h, uint8_t *map, uint8_t *host, uint64_t serial) {
     (void)pass_w, (void)pass_h;
-    if (size < 0x250 || size > 0x300 || !vr_cfg.stereo || !vr_xr.running) return;
+    if (size < 0x250 || size > 0x300 || !vr_cfg.stereo || !vr_xr.running) return 0;
     // learnt again and still nothing to rewrite: the generic copies (vr_cam_patch_any) take these views
-    if (__atomic_load_n(&F.frozen, __ATOMIC_RELAXED) && !F.nslots && F.relearnt) return;
+    if (__atomic_load_n(&F.frozen, __ATOMIC_RELAXED) && !F.nslots && F.relearnt) return 1;
+    int ret = 1;
     plat_mutex_lock(&C.lock);
-    if (!C.main_V_ok || !C.main_P_ok || !C.have) goto out;   // the main view comes first in a frame
+    if (!C.main_V_ok || !C.main_P_ok || !C.have) { ret = 0; goto out; }   // the main view comes first in a frame
     {
         uint64_t h = ((uint64_t)(uintptr_t)map >> 4) * 0x9E3779B97F4A7C15ull ^ serial * 0xC2B2AE3D27D4EB4Full ^ 0x5bd1e995;
         unsigned i = (unsigned)(h >> 52) & 4095, probes = 0;
@@ -819,6 +885,7 @@ void vr_cam_patch_fx(uint64_t size, uint32_t pass_w, uint32_t pass_h, uint8_t *m
     }
     if (!F.frozen) {
         fx_learn(b);
+        ret = 0;
         goto out;
     }
     // its own projection (depth rows) and the check that it is the main view's camera: its view or view-projection
@@ -864,6 +931,7 @@ void vr_cam_patch_fx(uint64_t size, uint32_t pass_w, uint32_t pass_h, uint8_t *m
     F.patched++;
 out:
     plat_mutex_unlock(&C.lock);
+    return ret;
 }
 
 // Other copies of the camera: the lighting, shadow and screen-space passes (compute dispatches, fragment stages) bind
@@ -1099,7 +1167,7 @@ static int patch_proj_locked(uint64_t size, uint8_t *map, uint8_t *host) {
     return patch_proj_with(size, map, host, &e, K.matched <= PJ_LEARN);
 }
 
-void vr_cam_patch_any(uint64_t size, uint8_t *map, uint8_t *host, uint64_t serial);
+int vr_cam_patch_any(uint64_t size, uint8_t *map, uint8_t *host, uint64_t serial);
 // A screen-space pass's frustum (a compute pass at a quarter of the picture, 0x300 bytes, MKW_VR_CAMSCAN with the
 // pictures, 05/12/2026): row 3 the half-angle tangents and the vertical FOV, rows 18-21 the near corners' rays and 22-25
 // the far ones (the game's vertical shift in them: -0.18 after the start's animation), row 26 the pixel-to-ray scale and
@@ -1195,15 +1263,130 @@ static int scene_tan_row(uint64_t size, uint8_t *map, uint8_t *host) {
     return 1;
 }
 
-void vr_cam_patch_any(uint64_t size, uint8_t *map, uint8_t *host, uint64_t serial) {
-    if (size < 48 || !vr_cfg.stereo || !vr_xr.running) return;
+// Native stereo: a block holding the head centre's view or starting with its inverse that the frame's main view did not
+// claim. The screen-space shadows' compute pass (a quarter of the picture, 0x300 bytes: the view at rows 4 and 28, its
+// inverse at 7), the deferred lighting's full-screen passes (another 0x300 block: the inverse view at rows 30-32, the
+// camera's position at 33, the shadow cascades from view space at rows 0-11, ns_turn) and the lighting's 0x1000 blocks
+// (the inverse view at row 0, the camera's position at rows 26 and 43) run after the frame's seal, when its view is no
+// longer known, and the 0x300 blocks do not start with the view: their views stayed the head centre's in both eyes, so
+// each picture's shadows were cast from the middle of the head, at the same place on the screen in both, seen far under
+// the ground (MKW_VR_IPD_SCALE=1000: the kart moved between the eyes, its shadow did not; the kart's own shadow is the
+// deferred lighting's cascades, 06/12/2026). Found by the CPU's recent views instead (K.ring, which keep each eye's
+// turn from the centre): their view, inverse view and position the replayed eye's.
+static int ns_row(uint64_t size) { return size == 0x300 ? 4 : 0; }   // the row the view starts (or its inverse)
+// (the translation within the eyes' distance of the centre's: the game's GPU copies of the camera block come back to
+// guest memory already turned for the eye drawn, so a later snapshot holds the left eye's view, which the right eye's
+// run then kept)
+static int ns_ring_of(const float *r0, int *inv) {
+    float eye = K.ipd * vr_cfg.ipd_scale * vr_cfg.units_per_meter * 1.5f;
+    for (int back = 0; back < CPU_RING; back++) {
+        int i = (int)((K.n + CPU_RING - 1 - back) % CPU_RING);
+        if (!K.ring[i].native) continue;
+        for (int w = 0; w < 2; w++) {
+            const float *q = w ? K.ring[i].IV0 : K.ring[i].V;
+            int same = 1;
+            for (int k = 0; k < 3 && same; k++) same = fabsf(r0[k] - q[k]) <= 1e-4f;
+            if (same) same = fabsf(r0[3] - q[3]) <= 1e-4f * fmaxf(1.0f, fabsf(q[3])) + eye;
+            if (same) return *inv = w, i;
+        }
+    }
+    return -1;
+}
+static void ns_turn(uint64_t size, uint8_t *map, uint8_t *host, int ci, int inv, int at) {
+    static float b[0x1000 / 4];
+    uint64_t n = (size > sizeof b ? sizeof b : size) & ~(uint64_t)15;
+    int rows = (int)(n / 16), pe = pass_eye;
+    if (pe != 0 && pe != 1) return;
+    plat_mutex_lock(&C.lock);
+    memcpy(b, host ? host : map, n);
+    float r0[4];
+    memcpy(r0, b + at * 4, sizeof r0);
+    int inv2, c2 = ns_ring_of(r0, &inv2);   // again under the lock (the ring moves on)
+    if (c2 != ci || inv2 != inv) goto out;
+    {
+        double V[16], Vn[16], Pn[16];
+        for (int k = 0; k < 16; k++) V[k] = k < 12 ? K.ring[ci].V[k] : (k == 15);
+        mul4(K.ring[ci].rel[pe], V, Vn);
+        projection(GAME_P, K.ring[ci].recs[pe].fov, Pn);
+        Mats g, m;
+        mats_from(V, GAME_P, &g);
+        mats_from(Vn, Pn, &m);
+        static const int kinds[] = {K_V3, K_IV3, K_VP, K_IVP};
+        int changed = 0;
+        float iv_in[12];   // (the lighting block's inverse view as it came: the cascades below were made with it)
+        if (at == 30) memcpy(iv_in, b + 30 * 4, sizeof iv_in);
+        for (int row = 0; row < rows; row++) {
+            int adv = 0;
+            for (unsigned ki = 0; ki < sizeof kinds / sizeof *kinds && !adv; ki++) {
+                int k = kinds[ki], nr = kind_rows[k];
+                if (row + nr > rows || !g.ok[k] || !m.ok[k]) continue;
+                for (int t = 0; t < 2 && !adv; t++)
+                    if (near_eq(b, row, nr, g.m[k], t)) adv = write_win(b, row, nr, m.m[k], t);
+            }
+            if (!adv && g.ok[K_POS] && m.ok[K_POS] && pos_eq(b, row, g.m[K_POS]))   // the camera's position
+                for (int k = 0; k < 3; k++) b[row * 4 + k] = (float)m.m[K_POS][k], adv = 1;
+            if (adv) changed++, row += adv - 1;
+        }
+        if (at == 30 && changed) {
+            // the deferred lighting's block (0x300: the inverse view at rows 30-32, the camera's position at 33): its
+            // rows 0-11 are the three shadow cascades' matrices from view space (the light's times the inverse view
+            // the block came with: the head centre's). The pass rebuilds each pixel's position in the eye's view space
+            // (its rays, row 40), so with the centre's those shadows fell where the head centre saw them, in both
+            // pictures (no depth between the eyes: far under the ground). The eye's: X V_in V_e^-1, V_in the view the
+            // block came with (the centre's, or an eye's already: the same block is seen again, and the game's GPU
+            // copies come back turned), so that a second pass changes nothing. Known by their last rows: the same
+            // unit direction of view space (the light-space perspective's, near the view's -z).
+            double IVin[16], Vin[16], IVe[16], F[16];
+            for (int k = 0; k < 16; k++) IVin[k] = k < 12 ? iv_in[k] : (k == 15);
+            int ok = inv4(IVin, Vin) && inv4(Vn, IVe);
+            if (ok) mul4(Vin, IVe, F);
+            for (int c = 0; c < 3 && ok; c++) {
+                const float *w0 = b + 3 * 4, *w = b + (c * 4 + 3) * 4;
+                double nn = (double)w[0] * w[0] + (double)w[1] * w[1] + (double)w[2] * w[2];
+                if (fabs(nn - 1) > 1e-3 || w[2] > -0.5f || fabsf(w[0] - w0[0]) > 1e-5f || fabsf(w[1] - w0[1]) > 1e-5f ||
+                    fabsf(w[2] - w0[2]) > 1e-5f)
+                    ok = 0;
+            }
+            static int casc_on = -1;   // MKW_VR_NS_CASCADES=0 (a test): those left as the centre's
+            if (casc_on < 0) casc_on = rt_knob("VR_NS_CASCADES", "1");
+            if (ok && casc_on) {
+                for (int c = 0; c < 3; c++) {
+                    double X[16], Y[16];
+                    for (int k = 0; k < 16; k++) X[k] = b[c * 16 + k];
+                    mul4(X, F, Y);
+                    for (int k = 0; k < 16; k++) b[c * 16 + k] = (float)Y[k];
+                }
+                static int told;
+                if (!told++) rt_log("vr: the deferred lighting's shadow cascades (0x300 bytes, rows 0-11, from view space) turned for each eye");
+            }
+        }
+        if (!changed) goto out;
+        memcpy(map, b, n);
+        if (host) memcpy(host, b, n);
+        static unsigned count[3][2];   // (0x300, 0x1000, the others) x eye: the first of each, then every 3000
+        int cls = size == 0x300 ? 0 : size == 0x1000 ? 1 : 2;
+        if (count[cls][pe]++ % 3000 == 0)
+            rt_log("vr: a block with the head centre's view (0x%llx bytes, %s at row %d): %d matrices rewritten for eye %d (%u)",
+                   (unsigned long long)size, inv ? "its inverse" : "the view", at, changed, pe, count[cls][pe]);
+    }
+out:
+    plat_mutex_unlock(&C.lock);
+}
+
+// The camera's generation: what vr_cam_patch_any decided for a block holds while it and the snapshot's stay the same.
+uint64_t vr_cam_gen(void) { return __atomic_load_n(&C.gen, __ATOMIC_RELAXED); }
+
+// 0 when the block is to be looked at again later (a projection not learnt yet), else 1.
+
+int vr_cam_patch_any(uint64_t size, uint8_t *map, uint8_t *host, uint64_t serial) {
+    if (size < 48 || !vr_cfg.stereo || !vr_xr.running) return 1;
     // without the lock first: each copy once a frame on this thread, and its first row against the view's (the
     // replay's threads bind thousands of blocks a frame; the lock at each one cost 20 ms a frame)
     {
         static _Thread_local struct { uint8_t *map; uint64_t serial, gen; } seen[2048];
         uint64_t gen = __atomic_load_n(&C.gen, __ATOMIC_RELAXED);
         unsigned i = (unsigned)((((uint64_t)(uintptr_t)map >> 4) ^ serial * 0x9E3779B97F4A7C15ull) >> 53) & 2047;
-        if (seen[i].map == map && seen[i].serial == serial && seen[i].gen == gen) return;
+        if (seen[i].map == map && seen[i].serial == serial && seen[i].gen == gen) return 1;
         seen[i].map = map, seen[i].serial = serial, seen[i].gen = gen;
         // before this frame's main view (the replay of the lighting can come after the seal cleared it): no copy of
         // the view can be told, but the projections can (they need the eyes' field of view only)
@@ -1220,18 +1403,32 @@ void vr_cam_patch_any(uint64_t size, uint8_t *map, uint8_t *host, uint64_t seria
             if (fabs(r0[k] - wa) > 1e-3 * fmax(1.0, fabs(wa))) a = 0;
             if (fabs(r0[k] - wo) > 1e-3 * fmax(1.0, fabs(wo))) o = 0;
         }
+        if (!a && !o && vr_native_stereo() && !__atomic_load_n(&C.flat, __ATOMIC_RELAXED)) {
+            static int ns_on = -1;   // MKW_VR_NS_LIGHTING=0 (a test): those left as the head centre's
+            if (ns_on < 0) ns_on = rt_knob("VR_NS_LIGHTING", "1");
+            float rv[4];
+            int at = ns_row(size);
+            if (at) memcpy(rv, (host ? host : map) + at * 16, sizeof rv);
+            int inv, ci = ns_on ? ns_ring_of(at ? rv : r0, &inv) : -1;
+            if (ci < 0 && ns_on && size == 0x300) {   // the deferred lighting's block: its inverse view at row 30
+                at = 30;
+                memcpy(rv, (host ? host : map) + at * 16, sizeof rv);
+                ci = ns_ring_of(rv, &inv);
+            }
+            if (ci >= 0) ns_turn(size, map, host, ci, inv, at);
+        }
         if (!a && !o) {
             // not a copy of the view: its projection or inverse projection elsewhere in it (the sky, the lighting's
             // screen-space passes), from the host copy only (cheap)
             static int lit_on = -1;   // MKW_VR_LIGHTING=0: those left as the game made them
             if (lit_on < 0) lit_on = rt_knob("VR_LIGHTING", "1");
-            if (!lit_on || __atomic_load_n(&C.flat, __ATOMIC_RELAXED) || seqwatch_main_menu() == 1) return;
+            if (!lit_on || __atomic_load_n(&C.flat, __ATOMIC_RELAXED) || seqwatch_main_menu() == 1) return 1;
             static int fr_on = -1;   // MKW_VR_FRUSTUM=0: the screen-space passes' frustum left as the game made it
             if (fr_on < 0) fr_on = rt_knob("VR_FRUSTUM", "1");
             if (fr_on) frustum_block(size, map, host);   // (from the mapping too: no host copy on a first submission)
-            if (!host) return;
-            if (proj_rows(size, (const float *)host) && !patch_proj(size, map, host)) seen[i].gen = 0;   // again later
-            return;
+            if (!host) return 1;
+            if (proj_rows(size, (const float *)host) && !patch_proj(size, map, host)) return seen[i].gen = 0, 0;   // again later
+            return 1;
         }
     }
     plat_mutex_lock(&C.lock);
@@ -1270,8 +1467,10 @@ void vr_cam_patch_any(uint64_t size, uint8_t *map, uint8_t *host, uint64_t seria
         int rows = (int)(n / 16);
         memcpy(b, from, n);
         if (!rot && rows >= 11 && near_eq(b, 7, 4, C.main_P, 0)) {   // a copy of the scene camera block (or its first rows)
-            if (pre)   // the turned view in its rows 0-2 (eye_mats turns those by C.E, the identity in race frames)
-                for (int k = 0; k < 12; k++) b[k] = (float)C.main_V[k];
+            // the turned view in its rows 0-2 (eye_mats turns those by C.E, the identity in alternate-eye race frames);
+            // a copy of the view itself: the main view's exact rows too (it may have been turned for an eye already)
+            for (int k = 0; k < 12; k++) b[k] = (float)C.main_V[k];
+            if (rows >= 24) raw_view(b, 21);
             double Pn[16];
             projection(C.main_P, C.cur.fov, Pn);
             Mats m;
@@ -1331,6 +1530,7 @@ void vr_cam_patch_any(uint64_t size, uint8_t *map, uint8_t *host, uint64_t seria
     }
 out:
     plat_mutex_unlock(&C.lock);
+    return 1;
 }
 
 // The race HUD on a plane in front of the head. The game draws its 2D (nn::ui2d layouts) with a perspective camera of
@@ -1341,9 +1541,11 @@ out:
 // the plane's X = x W/2, its tangent from the eye (X - e)/D, e the eye's offset (half the IPD), and the eye picture's
 // NDC 2 (t - (r + l)/2)/(r - l): an affine map, x' = A x + B w in clip space. Race frames only (the menus are on the
 // virtual screen, which shows the game's own picture).
+// Some layouts (the coin count, the lap: white text in the corners) come with their canvas offset in the x and y
+// rows' w (1.0864 0 0 1087.75 / 0 -1.93137 0 -1210.97): the map to the plane is linear, those too.
 static int ui_cam_rows(const float *m) {
-    return fabsf(m[1]) < 1e-4f && fabsf(m[2]) < 1e-4f && fabsf(m[3]) < 1e-2f && fabsf(m[4]) < 1e-4f &&
-           fabsf(m[6]) < 1e-4f && fabsf(m[7]) < 1e-2f && fabsf(m[8]) < 1e-4f && fabsf(m[9]) < 1e-4f &&
+    return fabsf(m[1]) < 1e-4f && fabsf(m[2]) < 1e-4f && fabsf(m[3]) < 1e4f && fabsf(m[4]) < 1e-4f &&
+           fabsf(m[6]) < 1e-4f && fabsf(m[7]) < 1e4f && fabsf(m[8]) < 1e-4f && fabsf(m[9]) < 1e-4f &&
            fabsf(m[12]) < 1e-4f && fabsf(m[13]) < 1e-4f && fabsf(m[14] + 1) < 1e-3f && m[15] > 100 && m[15] < 10000 &&
            fabsf(m[0]) > 0.05f && fabsf(m[5]) > 0.05f;
 }
@@ -1371,7 +1573,8 @@ void vr_ui_patch(uint64_t size, uint8_t *map, uint8_t *host, uint64_t serial) {
         XrFovf f = C.cur.fov;
         double l = tan(f.angleLeft), r = tan(f.angleRight), d = tan(f.angleDown), u = tan(f.angleUp);
         double D = vr_cfg.hud_distance, W = vr_cfg.hud_width, H = W * fabs(m[0] / m[5]);
-        double sx = m[0] < 0 ? -1 : 1, sy = m[5] < 0 ? -1 : 1;
+        // the clip space's own signs (the main 2D camera's): a layout's camera may flip its canvas (y down), not the screen
+        double sx = 1, sy = 1;
         XrQuaternionf q = C.cur.pose.orientation;
         XrVector3f pp = C.cur.pose.position;
         double R[9] = {1 - 2 * (q.y * q.y + q.z * q.z), 2 * (q.x * q.y - q.z * q.w),     2 * (q.x * q.z + q.y * q.w),
@@ -1430,12 +1633,25 @@ static void speed_step(void) {
     }
 }
 
-void vr_frame_seal(uint64_t frame) {
-    __atomic_add_fetch(&S.frames, 1, __ATOMIC_RELAXED);
+static void seal(uint64_t frame, int eye2);
+void vr_frame_seal(uint64_t frame) { seal(frame, 0); }
+void vr_frame_seal_eye2(uint64_t frame) { seal(frame, 1); }
+
+static void seal(uint64_t frame, int eye2) {
+    if (!eye2) __atomic_add_fetch(&S.frames, 1, __ATOMIC_RELAXED);
     if (!vr_active()) return;
     plat_mutex_lock(&C.lock);
     VrFrameRec r = C.have ? C.cur : (VrFrameRec){0};
     r.frame = frame;
+    if (eye2) {   // the second replay of a frame: its record, and the frame's state cleared again
+        r.frame = frame | VR_FRAME_EYE2;
+        ring2[frame % 16] = r;
+        C.have = 0, C.ndone = 0, C.gen++, C.main_V_ok = 0, C.main_new_ok = 0;
+        C.flat = C.cpu_frame = C.orig_ok = C.lit_ok = C.lit_pos_ok = 0;
+        ep_publish();
+        plat_mutex_unlock(&C.lock);
+        return;
+    }
     C.ring[frame % 16] = r;
     C.seq += C.have;   // the eye alternates over the frames that were drawn in stereo
     C.have = 0;
@@ -1467,10 +1683,16 @@ void vr_frame_seal(uint64_t frame) {
     plat_mutex_unlock(&C.lock);
 }
 
+int vr_frame_was_stereo(uint64_t frame) {
+    VrFrameRec r;
+    return vr_frame_take(frame, &r) && r.stereo > 0;
+}
+
 int vr_frame_take(uint64_t frame, VrFrameRec *out) {
     plat_mutex_lock(&C.lock);
-    int ok = C.ring[frame % 16].frame == frame;
-    if (ok) *out = C.ring[frame % 16];
+    const VrFrameRec *r = frame & VR_FRAME_EYE2 ? &ring2[frame % 16] : &C.ring[frame % 16];
+    int ok = r->frame == frame;
+    if (ok) *out = *r;
     plat_mutex_unlock(&C.lock);
     return ok;
 }

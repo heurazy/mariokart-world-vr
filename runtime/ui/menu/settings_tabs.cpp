@@ -838,9 +838,35 @@ static void tab_hacks(float scale) {
     opt_end();
 }
 
+// ---- VR (runtime/vr, MKW_VR=1): the headset's picture, first person, the driver's body, the wheel. The settings
+// marked live apply at once (vr_fp.c, vr_body.c, vr_input.c, vr_wheel.c read them again when one changes)
+static void tab_vr(float scale) {
+    opt_begin("##vr", scale);
+    opt_text(UI_MENU_VR_MENU_HINT);
+    opt_group(UI_MENU_VR_GROUP_VIEW);
+    static const char *const res_v[] = {"1080", "1440", "1800", "2160"};
+    static const char *const res_n[] = {"1080", "1440", "1800", "2160"};
+    opt_choice_list("MKW_RESOLUTION", UI_MENU_VR_RES, res_v, res_n, 4, UI_MENU_VR_RES_DESC, -1);
+    static const UiTextId cam[] = {UI_MENU_VR_CAMERA_FIRST, UI_MENU_VR_CAMERA_GAME};
+    opt_choice("MKW_VR_CAMERA", UI_MENU_VR_CAMERA, cam, 2, UI_MENU_VR_CAMERA_DESC);
+    static const UiTextId comfort[] = {UI_MENU_VR_COMFORT_BIG, UI_MENU_VR_COMFORT_GOOD, UI_MENU_VR_COMFORT_SMALL};
+    opt_choice("MKW_VR_FP_COMFORT", UI_MENU_VR_COMFORT, comfort, 3, UI_MENU_VR_COMFORT_DESC);
+    opt_group(UI_MENU_VR_GROUP_BODY);
+    static const UiTextId body[] = {UI_MENU_VR_BODY_FULL, UI_MENU_VR_BODY_ARMS, UI_MENU_VR_BODY_HANDS};
+    opt_choice("MKW_VR_BODY_VIEW", UI_MENU_VR_BODY, body, 3, UI_MENU_VR_BODY_DESC);
+    opt_slider("MKW_VR_BODY_HAND", UI_MENU_VR_HAND, 0.3f, 1.2f, UI_MENU_VR_HAND_DESC, 0.05f, "%.2f");
+    opt_toggle("MKW_VR_BODY_LEAN", UI_MENU_VR_LEAN, UI_MENU_VR_LEAN_DESC);
+    opt_group(UI_MENU_VR_GROUP_WHEEL);
+    opt_slider("MKW_VR_WHEEL_SNAP", UI_MENU_VR_SNAP, 0, 1, UI_MENU_VR_SNAP_DESC, 0.1f, "%.1f");
+    opt_toggle("MKW_VR_WHEEL_TURN", UI_MENU_VR_WHEEL_TURN, UI_MENU_VR_WHEEL_TURN_DESC);
+    opt_slider("MKW_VR_RUMBLE", UI_MENU_VR_RUMBLE, 0, 100, UI_MENU_VR_RUMBLE_DESC, 10, "%.0f %%");
+    opt_slider("MKW_VR_GRAB_PULSE", UI_MENU_VR_GRAB, 0, 100, UI_MENU_VR_GRAB_DESC, 10, "%.0f %%");
+    opt_end();
+}
+
 static const UiTextId kTabNames[TAB_COUNT] = {UI_MENU_TAB_SCREEN,   UI_MENU_TAB_GRAPHICS, UI_MENU_TAB_SOUND,
                                               UI_MENU_TAB_CONTROLS, UI_MENU_TAB_GENERAL,  UI_MENU_TAB_ADVANCED,
-                                              UI_MENU_TAB_HACKS};
+                                              UI_MENU_TAB_HACKS,    UI_MENU_TAB_VR};
 static int g_tab;               // the tab shown
 static int g_tab_request = -1;  // select this tab at the next layout; -1 none
 static int g_focus_page = -1;   // this tab's first row takes the cursor once it is shown; -1 none
@@ -869,6 +895,7 @@ enum { TAB_MOD = 100 };
 static int tab_order(int *out) {
     int n = 0;
     for (int k = TAB_SCREEN; k <= TAB_GENERAL; k++) out[n++] = k;
+    out[n++] = TAB_VR;
     for (int i = 0; i < plugins_tab_count(); i++) out[n++] = TAB_MOD + i;
     out[n++] = TAB_ADVANCED;
     out[n++] = TAB_HACKS;
@@ -897,7 +924,7 @@ void settings_tabs(float scale, float bottom) {
                                                                           : menu_text(kTabNames[k]),
                      k);   // the id stays per language
             // the testing and shortcut tabs in the dim colour: the ones most players need come first and stand out
-            bool quiet = k >= TAB_ADVANCED && k < TAB_MOD && k != g_tab;
+            bool quiet = (k == TAB_ADVANCED || k == TAB_HACKS) && k != g_tab;
             if (quiet) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             bool open = ImGui::BeginTabItem(label, nullptr, g_tab_request == k ? ImGuiTabItemFlags_SetSelected : 0);
             if (quiet) ImGui::PopStyleColor();
@@ -921,6 +948,7 @@ void settings_tabs(float scale, float bottom) {
             case TAB_GENERAL: tab_general(scale); break;
             case TAB_ADVANCED: tab_advanced(scale); break;
             case TAB_HACKS: tab_hacks(scale); break;
+            case TAB_VR: tab_vr(scale); break;
             default: plugins_tab_draw(k - TAB_MOD, scale); break;   // a mod's (MkwPage)
             }
             ImGui::EndTabItem();
@@ -941,7 +969,7 @@ const char *settings_tab_name(int tab) { return tab >= 0 && tab < TAB_COUNT ? me
 
 int settings_tab_record(int tab, OptSink *sink) {
     if (tab < 0 || tab >= TAB_COUNT || opt_sinking()) return -1;
-    if (tab >= TAB_ADVANCED) sink->flags |= MKW_SETF_DIM;   // drawn dim in the menu's tab bar
+    if (tab == TAB_ADVANCED || tab == TAB_HACKS) sink->flags |= MKW_SETF_DIM;   // drawn dim in the menu's tab bar
     opt_sink_begin(sink);
     switch (tab) {
     case TAB_SCREEN: tab_screen(1); break;
@@ -951,6 +979,7 @@ int settings_tab_record(int tab, OptSink *sink) {
     case TAB_GENERAL: tab_general(1); break;
     case TAB_ADVANCED: tab_advanced(1); break;
     case TAB_HACKS: tab_hacks(1); break;
+    case TAB_VR: tab_vr(1); break;
     }
     opt_sink_end();
     return 0;

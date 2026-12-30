@@ -31,7 +31,8 @@ static void ov_touch_states(Cpu *c) {
     // place, as the console reports a finger lifted.
     static int down, lx, ly, calls;
     if (!calls++) rt_log("touch: the game reads the touch screen");
-    int x, y, on = vr_touch_get(&x, &y);
+    extern int input_script_touch(int *x, int *y);   // MKW_INPUT_SCRIPT's TOUCH lines (input/input_script.c)
+    int x, y, on = vr_touch_get(&x, &y) || input_script_touch(&x, &y);
     if (on || down) {
         if (!on) x = lx, y = ly;
         int32_t one = 1, attr = on ? (down ? 0 : 1) : 2, st[6] = {x, y, 15, 15, 0, 0};

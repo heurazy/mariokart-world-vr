@@ -113,6 +113,8 @@ static const RtVersion versions[] = {
         .display_base_reg = 9,
         .pane_matrix_fn = 0x17f89f0,
         .ui_focus_fn = 0x7fd810,
+        .ui_focus_rect = 0x1cc,   // seqwatch.c seqwatch_ui_focus: the main menu's buttons (05/12/2026)
+        .kart_ptr = 0x520, .kart_pose = 0x260,   // vr_fp.c: found by MKW_VR_KARTSCAN in a GP race (05/12/2026)
         .camera_service = 0x378ecb8,   // RELATIVE at main+0x36f4148; 9 functions load it
         .race_events = RACE_EVENTS(0x353f5c0, 0x35448c0, 0x354a5d8, 0x353b3a0, 0x353f180, 0x3539c68, 0x3539db8,
                                    0x3547698, 0x35492e8, 0x353ce78, 0x35409c8, 0x353df10, 0x3534d90, 0x353f420),

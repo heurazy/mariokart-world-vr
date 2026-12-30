@@ -1,6 +1,7 @@
 // What vk_usnap.c shares with vk_usnap_take.c: the uniform ranges a submission binds, collected and sorted.
 #ifndef VK_USNAP_INT_H
 #define VK_USNAP_INT_H
+#include <stddef.h>
 #include <stdint.h>
 
 #include "nvn_api.h"
@@ -28,4 +29,8 @@ void usnap_take_cmp_extra(const UsnapTake *t);   // MKW_USNAP_CMP_X: storage and
 int usnap_dynamic(uint64_t addr, uint64_t size);   // a range in a CPU_UNCACHED pool (the game's per-frame ring)
 int usnap_ssbo_wanted(const p_bind_buf *b);       // MKW_USNAP_SSBO: this binding goes into the snapshot
 int usnap_take_compare(void);   // MKW_USNAP_CMP: taken only to count what changed before the recording
+// Native stereo (vk_usnap_take.c): the snapshot just made kept for the frame's second replay (vk_usnap_capture_next)
+int usnap_capture_wanted(void);
+void usnap_capture_made(const uint64_t *handles, int n, const void *reg, size_t stride, int nreg, const uint8_t *bytes,
+                        uint64_t total);
 #endif

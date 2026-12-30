@@ -46,6 +46,11 @@ typedef struct {
     uint8_t fx_group_word;     // the group's 8-byte word in that frame record (x29-relative)
     uint64_t fx_screen_group;  // the screen effects' value there (Knockout Tour's checkpoint rainbow)
     uint64_t ui_focus_fn;      // a menu button taking the cursor (seqwatch.c, MKW_UI_FOCUS)
+    uint32_t ui_focus_rect;    // in that button: its place, x y x y w w h h floats (layout units; 0 unknown)
+    // VR first person (runtime/vr/vr_fp.c): at the race camera's FOV write (host_camera_fov), x21 (the camera set) at
+    // kart_ptr holds the player's kart object, whose pose is at kart_pose: axes x (left), y (up), z (forward) and the
+    // position, 4 x 3 floats (0 unknown)
+    uint32_t kart_ptr, kart_pose;
     uint64_t camera_service;   // the global holding the camera service object (patches.c, set camera; 1.8.0)
     uint64_t aspect_first_lr;  // return of the camera aspect's first fdiv (set aspect): its projection stays 16:9 when
                                // tall; 0: tall Window is not offered (set vertplus)

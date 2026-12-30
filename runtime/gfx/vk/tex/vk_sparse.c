@@ -981,7 +981,7 @@ VkSparseOrder vk_sparse_order(uint64_t fence, int binds) {
     if (!binds) return (VkSparseOrder){order_tl, order_tl, bind_val, ++order_val};
     plat_mutex_lock(&sp_lock);
     if (fence) {
-        for (int i = 0; i < ndying; i++) vk_completion_add(fence, slot_reap, dying[i]);
+        for (int i = 0; i < ndying; i++) vk_completion_add_free(fence, slot_reap, dying[i]);
         ndying = 0;
     }
     if (ndirty || ntail_pending) {

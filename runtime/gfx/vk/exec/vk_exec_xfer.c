@@ -82,6 +82,16 @@ static void note_gpu_write(VkExec *ex, uint64_t addr, uint64_t size) {
     *r = (Range){addr, size};
     vk_mem_gpu_pending(addr, size);
     vk_completion_add(ex->fence, guest_written_cb, r);
+    if (vk_ns_journal_on()) vk_ns_note_write(addr, size);   // native stereo: the right eye's run writes it again
+}
+
+// Native stereo (vk_ns.c): a kept submission's GPU write, made again by its second run of value fence.
+void vk_exec_xfer_rewritten(uint64_t fence, uint64_t addr, uint64_t size) {
+    Range *r = malloc(sizeof *r);
+    if (!r) rt_fatal("vk: out of memory");
+    *r = (Range){addr, size};
+    vk_mem_gpu_pending(addr, size);
+    vk_completion_add(fence, guest_written_cb, r);
 }
 
 typedef struct { volatile uint32_t *val; uint32_t mode, value; } EventWrite;

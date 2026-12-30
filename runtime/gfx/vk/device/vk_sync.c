@@ -400,13 +400,102 @@ void vk_sync_start(void) {
     plat_mutex_unlock(&start_lock);
 }
 
+// ---- Native stereo resubmission (vk_backend.c ns_second, vk.h)
+// vk_sync_capture(1): the submission's own command buffers (each part's, the chunks' it carries) are listed in queue
+// order and begun for simultaneous use, so the right eye can submit them again while the left eye's run may still be
+// on the GPU. Replay thread (split and submit run there); the chunk threads read cap_on for their begin flags.
+static volatile int cap_on;
+static VkCommandBuffer *cap_cb;
+static int cap_n, cap_c;
+static void cap_add(VkCommandBuffer cb) {
+    if (cap_n == cap_c && !(cap_cb = realloc(cap_cb, sizeof *cap_cb * (size_t)(cap_c = cap_c ? cap_c * 2 : 32))))
+        rt_fatal("vk: out of memory (kept command buffers)");
+    cap_cb[cap_n++] = cb;
+}
+void vk_sync_capture(int on) {
+    if (on) cap_n = 0;
+    __atomic_store_n(&cap_on, on, __ATOMIC_RELEASE);
+}
+int vk_sync_capturing(void) { return __atomic_load_n(&cap_on, __ATOMIC_ACQUIRE); }
+int vk_sync_captured(VkCommandBuffer **cbs) {
+    *cbs = NULL;
+    if (!cap_n) return 0;
+    if (!(*cbs = malloc(sizeof **cbs * (size_t)cap_n))) rt_fatal("vk: out of memory (kept command buffers)");
+    memcpy(*cbs, cap_cb, sizeof **cbs * (size_t)cap_n);
+    int n = cap_n;
+    cap_n = 0;
+    return n;
+}
+VkCommandBufferUsageFlags vk_cb_usage(void) {
+    return __atomic_load_n(&cap_on, __ATOMIC_ACQUIRE) ? VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT
+                                                      : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+}
+
+// Windows of values whose command buffers and freed resources are kept: from lo (the frame's first left submission)
+// while open, then up to hi until the right eye's last value is reached. The free callbacks of an open window wait in
+// it and go to the queue at that value when it closes (or at their own when the frame is not drawn again).
+typedef struct { uint64_t lo, hi, until; int open; VkCompletionList held; } NsWin;
+#define NSW_N 4
+static NsWin nsw[NSW_N];
+static PlatMutex nsw_lock = PLAT_MUTEX_INIT;
+
+int vk_ns_window_open(uint64_t lo) {
+    uint64_t d = vk_sync_fence_done();
+    plat_mutex_lock(&nsw_lock);
+    int k = -1;
+    for (int i = 0; i < NSW_N && k < 0; i++)
+        if (!nsw[i].lo || (!nsw[i].open && nsw[i].until <= d)) k = i;
+    if (k >= 0) {
+        free(nsw[k].held.e);
+        nsw[k] = (NsWin){.lo = lo, .hi = UINT64_MAX, .until = UINT64_MAX, .open = 1};
+    }
+    plat_mutex_unlock(&nsw_lock);
+    return k >= 0;
+}
+
+void vk_ns_window_close(uint64_t hi, uint64_t until) {
+    plat_mutex_lock(&nsw_lock);
+    NsWin *w = NULL;
+    for (int i = 0; i < NSW_N && !w; i++)
+        if (nsw[i].lo && nsw[i].open) w = &nsw[i];
+    if (!w) {
+        plat_mutex_unlock(&nsw_lock);
+        return;
+    }
+    VkCompletionList l = w->held;
+    w->held = (VkCompletionList){0};
+    w->open = 0, w->hi = hi, w->until = until;
+    if (!until) w->lo = 0;   // not kept: the window goes
+    plat_mutex_unlock(&nsw_lock);
+    for (int i = 0; i < l.n; i++)
+        vk_completion_add(until > l.e[i].fence ? until : l.e[i].fence, l.e[i].fn, l.e[i].arg);
+    free(l.e);
+}
+
+static int held_locked(uint64_t f, uint64_t gpu) {   // nsw_lock held
+    for (int i = 0; i < NSW_N; i++) {
+        const NsWin *w = &nsw[i];
+        if (w->lo && f >= w->lo && (w->open || (f <= w->hi && w->until > gpu))) return 1;
+    }
+    return 0;
+}
+int vk_ns_held(uint64_t f, uint64_t gpu) {
+    int any = 0;
+    for (int i = 0; i < NSW_N; i++) any |= nsw[i].lo != 0;   // (unlocked: none open most of the time)
+    if (!any) return 0;
+    plat_mutex_lock(&nsw_lock);
+    int r = held_locked(f, gpu);
+    plat_mutex_unlock(&nsw_lock);
+    return r;
+}
+
 // The index of a command buffer the GPU no longer uses, claimed for value `fence`. Called with sub_lock held; may move
 // slots[].
 static int claim_slot(VkCtx *c, uint64_t fence) {
     uint64_t gpu = 0;
     vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
     for (int i = 0; i < nslots; i++)
-        if (slots[i].fence <= gpu) {
+        if (slots[i].fence <= gpu && !vk_ns_held(slots[i].fence, gpu)) {
             slots[i].fence = fence;
             return i;
         }
@@ -552,6 +641,10 @@ VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra) {
     for (int i = 0; i < nextra; i++)
         cbi[2 + i] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = extra[i]};
     if (tail) cbi[2 + nextra] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = tail};
+    if (cap_on) {   // native stereo: the part's own buffers (not the prologue's copies nor the timestamps)
+        cap_add(cb);
+        for (int i = 0; i < nextra; i++) cap_add(extra[i]);
+    }
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
                         .commandBufferInfoCount = (pro ? 2u : 1u) + (uint32_t)nextra + (tail ? 1u : 0u),
                         .pCommandBufferInfos = pro ? cbi : cbi + 1};
@@ -583,8 +676,7 @@ VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra) {
     vk_mem_note_submit(++part_val);   // objects destroyed from here on may be in use by the part just submitted
     if (ss) k0 = kern_now_ns();
     CmdSlot *s = take_slot(c, cur_fence);   // the submitted part keeps its slot until the value is reached
-    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                                   .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = vk_cb_usage()};
     if (ss) q1 = kern_now_ns(), ss_ns[SS_SPLIT_CLAIM] += q1 - k0, k0 = q1;
     vkBeginCommandBuffer(s->cb, &bi);
     if (ss) ss_ns[SS_SPLIT_BEGIN] += kern_now_ns() - k0;
@@ -619,8 +711,7 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     cur_fence = fence;
     vk_mem_recording(fence);
     CmdSlot *s = take_slot(c, fence);
-    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                                   .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = vk_cb_usage()};
     cpuctr_tick(CPUCTR_REPLAY_OUT);   // MKW_CPU_COUNTERS: the replay thread outside its recordings
     uint64_t t0 = perf_begin();
     simtrace("rb", fence, (uint64_t)n, 0);   // MKW_SIMTRACE: the replay starts recording this submit
@@ -650,6 +741,7 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     VkCommandBuffer pro = prologue(c, fence);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_PROLOGUE] += q1 - q0, q0 = q1;
     s = &slots[cur_slot];
+    if (cap_on && recorded) cap_add(s->cb);
     VkCommandBufferSubmitInfo cbi[2] = {{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = pro},
                                         {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->cb}};
     VkSemaphoreSubmitInfo sig[3] = {{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = c->timeline,
@@ -715,7 +807,7 @@ void vk_completion_add(uint64_t fence, void (*fn)(void *), void *arg) {
             l->cap = l->cap ? l->cap * 2 : 64;
             if (!(l->e = realloc(l->e, sizeof *l->e * (size_t)l->cap))) rt_fatal("vk: out of memory (completion list)");
         }
-        l->e[l->n++] = (VkCompletionEnt){fence, fn, arg};
+        l->e[l->n++] = (VkCompletionEnt){fence, fn, arg, 0};
         return;
     }
     plat_mutex_lock(&st_lock);
@@ -735,6 +827,90 @@ void vk_completion_add(uint64_t fence, void (*fn)(void *), void *arg) {
     // for the submission it records: counter reports, freed resources) becomes due through the submit, which wakes it.
     if (fence <= done) plat_cond_broadcast(&cv_work);
     plat_mutex_unlock(&st_lock);
+}
+
+void vk_completion_add_free(uint64_t fence, void (*fn)(void *), void *arg) {
+    if (defer_to) {
+        vk_completion_add(fence, fn, arg);
+        defer_to->e[defer_to->n - 1].frees = 1;
+        return;
+    }
+    int any = 0;
+    for (int i = 0; i < NSW_N; i++) any |= nsw[i].lo != 0;
+    if (any) {
+        plat_mutex_lock(&nsw_lock);
+        for (int i = 0; i < NSW_N; i++) {
+            NsWin *w = &nsw[i];
+            if (!w->lo || fence < w->lo) continue;
+            if (w->open) {   // kept until the window closes
+                VkCompletionList *l = &w->held;
+                if (l->n == l->cap && !(l->e = realloc(l->e, sizeof *l->e * (size_t)(l->cap = l->cap ? l->cap * 2 : 256))))
+                    rt_fatal("vk: out of memory (kept callbacks)");
+                l->e[l->n++] = (VkCompletionEnt){fence, fn, arg, 1};
+                plat_mutex_unlock(&nsw_lock);
+                return;
+            }
+            if (fence <= w->hi && w->until > fence) fence = w->until;
+        }
+        plat_mutex_unlock(&nsw_lock);
+    }
+    vk_completion_add(fence, fn, arg);
+}
+
+void vk_completion_forward(const VkCompletionEnt *e) {
+    if (e->frees) vk_completion_add_free(e->fence, e->fn, e->arg);
+    else vk_completion_add(e->fence, e->fn, e->arg);
+}
+
+// The right eye's run of a kept submission (vk_sync_capture): its buffers again, as the next value, the way
+// vk_sync_submit sends its last part (sparse order, the part semaphore), without recording anything.
+uint64_t vk_sync_resubmit(const VkCommandBuffer *cbs, int n) {
+    vk_sync_start();
+    VkCtx *c = vk_ctx();
+    plat_mutex_lock(&sub_lock);
+    uint64_t fence = __atomic_load_n(&issued, __ATOMIC_ACQUIRE) + 1;
+    cur_fence = fence;
+    vk_mem_recording(fence);
+    vk_queue_lock();
+    vk_sparse_order(fence, 2);
+    vk_queue_unlock();
+    vk_upload_flush(0);
+    VkCommandBufferSubmitInfo cbs_s[64], *cbi = n <= 64 ? cbs_s : malloc(sizeof *cbi * (size_t)n);
+    if (!cbi) rt_fatal("vk: out of memory (resubmission)");
+    for (int i = 0; i < n; i++)
+        cbi[i] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cbs[i]};
+    VkSemaphoreSubmitInfo sig[3] = {{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = c->timeline,
+                                     .value = fence, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
+                                    {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = part_sem,
+                                     .value = part_val + 1, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
+    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = (uint32_t)n,
+                        .pCommandBufferInfos = cbi, .signalSemaphoreInfoCount = 3, .pSignalSemaphoreInfos = sig};
+    wb_wait(fence);
+    vk_queue_lock();
+    VkSparseOrder so = vk_sparse_order(fence, 1);
+    VkSemaphoreSubmitInfo bw = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.wsem, .value = so.wait,
+                                .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    sig[2] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.ssem,
+                                     .value = so.signal, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    if (!so.ssem) si.signalSemaphoreInfoCount = 2;
+    if (so.wsem && (so.wait || so.wsem != so.ssem)) si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &bw;
+    VkResult r = queue_submit(c->gfx_queue, &si);
+    vk_queue_unlock();
+    if (cbi != cbs_s) free(cbi);
+    vk_tl_queue_submit(fence);
+    __atomic_store_n(&queued, fence, __ATOMIC_RELEASE);
+    if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
+    if (r != VK_SUCCESS) rt_fatal("vk: vkQueueSubmit2 of the right eye's value %llu failed (%d)", (unsigned long long)fence, (int)r);
+    vk_mem_note_submit(++part_val);
+    vk_mem_recording(0);
+    if (vk_sim_on()) vk_sim_issue(fence);
+    plat_mutex_lock(&st_lock);
+    issued_part = part_val;
+    __atomic_store_n(&issued, fence, __ATOMIC_RELEASE);
+    plat_cond_broadcast(&cv_work);
+    plat_mutex_unlock(&st_lock);
+    plat_mutex_unlock(&sub_lock);
+    return fence;
 }
 
 static int fence_wait_impl(uint64_t value, uint64_t timeout_ns);

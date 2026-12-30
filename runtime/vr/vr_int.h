@@ -112,7 +112,24 @@ int vr_input_recenter_pressed(void);   // a press of the recenter button since t
 // The pointer for the layers (XR thread): its ray's origin and end in the application space, *hit when it ends on the
 // menu screen. 0 when there is none to draw.
 int vr_input_pointer(float origin[3], float end[3], int *hit);
+int vr_input_hands(XrPosef pose[2], int ok[2], int held[2], float wheel[5]);   // the first-person hands (vr_input.c)
 // ---- vr_present.c, for the pointer: the menu screen is what the headset shows; its quad (centre at -distance on z)
 int vr_present_screen_shown(void);
 void vr_present_screen_rect(float *distance, float *width, float *height);
 void vr_d3d_fill(void *texture, uint32_t w, uint32_t h, const void *rgba);   // under vr_xr_queue_lock
+// vr_body.c: the driver's body in first person (the arms on the hands, the head hidden)
+int vr_body_frame(uint64_t arr, const float kart[12], const float eye_off[2], float eye[3], float wheel[4], float E12[12],
+                  float Er12[12]);   // E12: the seat on the body drawn; Er12: the roll the horizon follows
+void vr_body_finish(const double S[12], const float *rim);   // rim: the wheel drawn (vr_wheel_rim: c, n, r) or 0
+void vr_body_reset(void);
+uint64_t vr_body_find_fskl(uint64_t arr);             // the FSKL naming the bones at arr, or 0
+void vr_body_wheel_tilt(float tilt);                  // the wheel drawn's tilt (vr_wheel.c), radians, top toward the driver
+int vr_body_wheel_world(float out[3]);                // the driver's hands' wheel as it sat, in the world, this frame
+int vr_wheel_probe(uint64_t arr);                     // the bones at arr are a kart's (vr_wheel.c)
+void vr_wheel_frame(uint64_t kart, const float *wc, float angle);   // the kart's wheel turned (wc 0: none found)
+void vr_wheel_lost(void);
+int vr_wheel_rim(float c[3], float n[3], float *r);   // the rim found, in the world: centre, axis toward the driver, radius
+void vr_body_log_skel(uint64_t arr);
+int vr_body_probe(uint64_t arr, int *nbones, int *head);   // the search: a named skeleton with arms and a head
+void vr_input_wheel_geom(float down, float fwd, float r);   // vr_input.c: the held wheel where the game's is
+int vr_input_wheel_rim(const float c[3], const float n[3], float r);   // vr_input.c: the held wheel on the rim drawn (app space)

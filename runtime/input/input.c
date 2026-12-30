@@ -1141,6 +1141,7 @@ int input_pad_read(uint64_t *buttons, int32_t *lx, int32_t *ly) {
     int ok = state == 1 && pad0_read(direct, &s, &b, sl, sr, NULL, NULL);
     plat_mutex_unlock(&glock);
     if (direct) plat_mutex_unlock(&lock);
+    if (vr_input_pad(&b, sl)) ok = 1;   // VR: the headset's controllers work the menu too (runtime/vr/vr_input.c)
     *buttons = b;
     *lx = sl[0];
     *ly = sl[1];

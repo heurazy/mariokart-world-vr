@@ -299,6 +299,9 @@ void vk_mem_gpu_wrote(const VkMemSpan *sp, uint64_t size);
 void *vk_usnap_take(const uint64_t *handles, int n);  // MKW_USNAP_AT_SUBMIT (vk_usnap_take.c), on the submitting thread:
                                                       // the copy, which travels with the submission (NULL none)
 void vk_usnap_take_use(void *take);                   // the replay thread, before recording: the next one to begin
+void vk_usnap_capture_next(int on);                  // native stereo: the next snapshot kept for the second replay
+void *vk_usnap_captured(void);                       // ... as a take (vk_usnap_take_use), NULL none
+void vk_usnap_take_drop(void *take);                 // ... freed when not used
 void vk_usnap_begin(const uint64_t *handles, int n, uint64_t fence);
 void vk_usnap_join(void);   // MKW_USNAP_SPLIT: the whole snapshot of the submission in place (replay thread)
 void vk_usnap_end(uint64_t fence);
@@ -738,9 +741,48 @@ void vk_pt_draw(VkCommandBuffer cb, const GfxShader *a, const GfxShader *b);   /
 void vk_completion_add(uint64_t fence, void (*fn)(void *), void *arg);
 // MKW_REPLAY_PAR: while a list is set on a thread, its vk_completion_add calls go to the list instead, so the chunks
 // recorded on several threads hand their callbacks to the queue in op order (the caller adds each entry afterwards).
-typedef struct { uint64_t fence; void (*fn)(void *); void *arg; } VkCompletionEnt;
+typedef struct { uint64_t fence; void (*fn)(void *); void *arg; int frees; } VkCompletionEnt;
 typedef struct { VkCompletionEnt *e; int n, cap; } VkCompletionList;
 void vk_completion_defer(VkCompletionList *l);   // NULL: add at once again
+void vk_completion_forward(const VkCompletionEnt *e);   // a deferred entry to the queue, as it was added
+// Native stereo resubmission (vk_ns.c, vk_backend.c ns_second): the left eye's command buffers go to the GPU a second
+// time for the right eye. A callback that only frees or recycles what the GPU work uses (descriptor pools, transient
+// memory, views, snapshot arenas, mirrors) is added with vk_completion_add_free: inside a frame being kept for that
+// it waits for the right eye's value. Guest-visible effects (event writes, reports, write-backs) keep vk_completion_add.
+void vk_completion_add_free(uint64_t fence, void (*fn)(void *), void *arg);
+int vk_ns_window_open(uint64_t lo);                 // replay thread: from value lo on, frees and buffers are kept; 0 none free
+void vk_ns_window_close(uint64_t hi, uint64_t until);   // ... for values up to hi, until value until (0: not kept after all)
+int vk_ns_held(uint64_t fence, uint64_t gpu);       // a command buffer of value fence still kept (gpu: the timeline's value)
+VkCommandBufferUsageFlags vk_cb_usage(void);         // the begin flags for a submission's buffers: simultaneous use when kept
+void vk_sync_capture(int on);                       // replay thread: the next submission's buffers are kept (vk_sync_captured)
+int vk_sync_captured(VkCommandBuffer **cbs);        // the buffers kept, in queue order (the caller frees the array)
+int vk_sync_capturing(void);
+uint64_t vk_sync_resubmit(const VkCommandBuffer *cbs, int n);   // the buffers again as a new value; returns it
+// vk_ns.c: what a kept submission needs for its second run (see there)
+typedef struct VkNsCap VkNsCap;
+// A camera patch's first visit of a block in a kept submission: kind 0 the scene camera (vr_cam_patch), 1 the
+// effects' view, 2 another copy (vr_cam_patch_any), 3 the HUD's camera; n the bytes it was given, size its size
+// argument, the arena's buffer and offset of the block, and the rows the left eye's patch changed (lo > hi: none).
+typedef struct { uint8_t kind, has_host; uint16_t llo, lhi; uint32_t n, size, pw, ph; uint64_t addr, off; VkBuffer buf; } VkNsJ;
+int vk_ns_resubmit_on(void);              // MKW_VR_NS_RESUBMIT (default 1; 0: the right eye recorded again)
+int vk_ns_journal_on(void);               // a submission is being kept (any recording thread)
+void vk_ns_cap_begin(void);               // replay thread, around a kept submission's submit
+VkNsCap *vk_ns_cap_end(void);
+void vk_ns_cap_free(VkNsCap *c);
+int vk_ns_cap_cbs(const VkNsCap *c, const VkCommandBuffer **cbs);
+int vk_ns_cap_journal(const VkNsCap *c, const VkNsJ **j);
+void vk_ns_journal_add(const VkNsJ *e);
+void vk_ns_note_write(uint64_t addr, uint64_t size);   // vk_exec_xfer.c: a GPU write into guest memory
+void vk_ns_note_res(void *res);                        // vk_exec_cb.c: a CbRes of the kept submission
+void vk_ns_rewrites(const VkNsCap *c, uint64_t fence);
+void vk_exec_xfer_rewritten(uint64_t fence, uint64_t addr, uint64_t size);
+void vk_exec_cb_rewritten(void *res, uint64_t fence);
+void vk_ns_stage_begin(void);
+int vk_ns_stage(VkBuffer dst, uint64_t off, const void *src, uint64_t len);
+VkCommandBuffer vk_ns_stage_cb(void);
+void vk_ns_stage_sent(uint64_t fence);
+int vk_usnap_where(const uint8_t *map, VkBuffer *buf, uint64_t *off);   // the arena buffer and offset of a block's mapping
+const uint8_t *vk_usnap_take_bytes(const void *take, uint64_t lo, uint64_t hi);   // a kept snapshot's bytes; NULL none
 // gfx_vulkan_backend (vk_backend.c): presents go to a present thread and run after the submissions made before them.
 void rdoc_init(void);                     // runtime/rdoc.c: MKW_RDOC debug capture; before vkCreateInstance
 int rdoc_active(void);

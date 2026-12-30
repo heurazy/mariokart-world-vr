@@ -210,7 +210,7 @@ void vk_pool_fini(pool_t *p) {
     // A shadow or physical pool's storage goes once the GPU is done with what was submitted: the game used the pool last
     // before its wait, so neither the submission being recorded nor a queued one names it. Waiting for the next
     // submission instead held freed storage while loading, and a staging buffer found the host heap full (rt-b0).
-    if (r->mbuf) mirror_retiring(r), vk_completion_add(vk_sync_issued() + 1, mirror_retire, r);
+    if (r->mbuf) mirror_retiring(r), vk_completion_add_free(vk_sync_issued() + 1, mirror_retire, r);
     else if (r->used && !guest_storage && r->kind != POOL_VIRT) {
         if (vk_guard_on()) {
             uint64_t part, f = vk_sync_issued_pair(&part);
@@ -219,9 +219,9 @@ void vk_pool_fini(pool_t *p) {
                 if (r->chunks[i].alloc)
                     vk_guard_tie("physical pool chunk", (uint64_t)(uintptr_t)r->chunks[i].buf, r->lo + i * phys_chunk(),
                                  r->chunks[i].use, part);
-            mirror_retiring(r), vk_completion_add(f, mirror_retire, r);
+            mirror_retiring(r), vk_completion_add_free(f, mirror_retire, r);
         } else {
-            mirror_retiring(r), vk_completion_add(vk_sync_issued(), mirror_retire, r);
+            mirror_retiring(r), vk_completion_add_free(vk_sync_issued(), mirror_retire, r);
         }
     }
     else destroy_rec(c, r);

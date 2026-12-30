@@ -4362,3 +4362,151 @@ msgstr ""
 msgctxt "UI_LAUNCH_NEWUI_TRY"
 msgid "Try it"
 msgstr "Coba"
+
+msgctxt "UI_MENU_TAB_VR"
+msgid "VR"
+msgstr ""
+
+msgctxt "UI_MENU_VR_GROUP_VIEW"
+msgid "View"
+msgstr ""
+
+msgctxt "UI_MENU_VR_GROUP_BODY"
+msgid "Body and hands"
+msgstr ""
+
+msgctxt "UI_MENU_VR_GROUP_WHEEL"
+msgid "Steering wheel and vibration"
+msgstr ""
+
+msgctxt "UI_MENU_VR_MENU_HINT"
+msgid ""
+"In the headset, hold the left controller's menu button and click the left stick to open or close "
+"this menu."
+msgstr ""
+
+msgctxt "UI_MENU_VR_RES"
+msgid "Render resolution"
+msgstr ""
+
+msgctxt "UI_MENU_VR_RES_DESC"
+msgid ""
+"The height in pixels each eye's picture is drawn at. Higher is sharper but costs much more: both "
+"eyes are drawn every frame. Applies after a restart."
+msgstr ""
+
+msgctxt "UI_MENU_VR_CAMERA"
+msgid "Race camera"
+msgstr ""
+
+msgctxt "UI_MENU_VR_CAMERA_DESC"
+msgid ""
+"First person puts you in the driver's seat, behind the wheel. Behind the kart keeps the game's "
+"own camera. Clicking the right stick switches between them during a race."
+msgstr ""
+
+msgctxt "UI_MENU_VR_CAMERA_FIRST"
+msgid "First person"
+msgstr ""
+
+msgctxt "UI_MENU_VR_CAMERA_GAME"
+msgid "Behind the kart"
+msgstr ""
+
+msgctxt "UI_MENU_VR_COMFORT"
+msgid "First-person motion"
+msgstr ""
+
+msgctxt "UI_MENU_VR_COMFORT_DESC"
+msgid ""
+"How much the view follows the kart's own movements in first person. Strong stomach: every bounce, "
+"lean, drift and wall ride, as the kart moves (not the tricks' flips). Good stomach: about half of "
+"it, smoothed. Sensitive stomach: the view barely moves, the horizon stays level."
+msgstr ""
+
+msgctxt "UI_MENU_VR_COMFORT_BIG"
+msgid "Strong stomach"
+msgstr ""
+
+msgctxt "UI_MENU_VR_COMFORT_GOOD"
+msgid "Good stomach"
+msgstr ""
+
+msgctxt "UI_MENU_VR_COMFORT_SMALL"
+msgid "Sensitive stomach"
+msgstr ""
+
+msgctxt "UI_MENU_VR_BODY"
+msgid "Driver's body"
+msgstr ""
+
+msgctxt "UI_MENU_VR_BODY_DESC"
+msgid ""
+"What you see of the driver in first person: the whole body, only the arms and hands, or only the "
+"hands. The hands always follow the controllers."
+msgstr ""
+
+msgctxt "UI_MENU_VR_BODY_FULL"
+msgid "Whole body"
+msgstr ""
+
+msgctxt "UI_MENU_VR_BODY_ARMS"
+msgid "Arms and hands"
+msgstr ""
+
+msgctxt "UI_MENU_VR_BODY_HANDS"
+msgid "Hands only"
+msgstr ""
+
+msgctxt "UI_MENU_VR_HAND"
+msgid "Hand size"
+msgstr ""
+
+msgctxt "UI_MENU_VR_HAND_DESC"
+msgid ""
+"The driver's hands' size against their own (1). Smaller cartoon hands hide less of the wheel."
+msgstr ""
+
+msgctxt "UI_MENU_VR_LEAN"
+msgid "Lean with the headset"
+msgstr ""
+
+msgctxt "UI_MENU_VR_LEAN_DESC"
+msgid "Leaning your head sideways or forward bends the driver's upper body the same way."
+msgstr ""
+
+msgctxt "UI_MENU_VR_SNAP"
+msgid "Hands on the wheel"
+msgstr ""
+
+msgctxt "UI_MENU_VR_SNAP_DESC"
+msgid ""
+"How firmly a hand holding the wheel stays on its rim (1: always on it, 0: exactly where your hand "
+"is)."
+msgstr ""
+
+msgctxt "UI_MENU_VR_WHEEL_TURN"
+msgid "Kart's wheel turns"
+msgstr ""
+
+msgctxt "UI_MENU_VR_WHEEL_TURN_DESC"
+msgid ""
+"The kart's steering wheel turns with your hands. Other racers with the same kart body see theirs "
+"turn too."
+msgstr ""
+
+msgctxt "UI_MENU_VR_RUMBLE"
+msgid "Controller vibration"
+msgstr ""
+
+msgctxt "UI_MENU_VR_RUMBLE_DESC"
+msgid "The game's vibration (driving, bumps, items, hits) on the controllers, in percent. 0: none."
+msgstr ""
+
+msgctxt "UI_MENU_VR_GRAB"
+msgid "Vibration when grabbing the wheel"
+msgstr ""
+
+msgctxt "UI_MENU_VR_GRAB_DESC"
+msgid "A short pulse when a hand takes hold of the wheel, in percent. 0: none."
+msgstr ""

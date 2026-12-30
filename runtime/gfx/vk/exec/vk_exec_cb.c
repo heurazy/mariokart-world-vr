@@ -62,9 +62,8 @@ static void written_one(void *ctx, int i) {
     if (r->written[i].own) vk_gpu_written(r->written[i].addr, r->written[i].size);
 }
 
-static void cb_done(void *arg) {   // completion thread
+static void cb_written(void *arg) {   // completion thread: the storage the GPU wrote, back to guest memory
     CbRes *r = arg;
-    VkCtx *c = vk_ctx();
     // MKW_WB_PAR: a callback with enough bytes to compare shares its ranges out (vk_wb_par.c)
     uint64_t wbytes = 0;
     int nown = 0;
@@ -74,6 +73,11 @@ static void cb_done(void *arg) {   // completion thread
     else
         for (int i = 0; i < r->nwritten; i++)
             if (r->written[i].own) vk_gpu_written(r->written[i].addr, r->written[i].size);
+}
+
+static void cb_free(void *arg) {   // completion thread: the pools and transient memory, given back
+    CbRes *r = arg;
+    VkCtx *c = vk_ctx();
     for (int i = 0; i < r->npools; i++) {
         vkResetDescriptorPool(c->device, r->pools[i], 0);
         plat_mutex_lock(&spare_lock);
@@ -92,12 +96,38 @@ static void cb_done(void *arg) {   // completion thread
     free(r->written), free(r->wslot), free(r->pools), free(r->chunks), free(r);
 }
 
+static void cb_done(void *arg) { cb_written(arg), cb_free(arg); }
+
+typedef struct { uint64_t addr, size; } WRange;
+static void range_written(void *arg) {
+    WRange *w = arg;
+    vk_gpu_written(w->addr, w->size);
+    free(w);
+}
+// Native stereo (vk_ns.c): the storage a kept submission's GPU work wrote, written again by its second run of value
+// fence (the CbRes is kept until then: cb_free went to vk_completion_add_free).
+void vk_exec_cb_rewritten(void *res, uint64_t fence) {
+    CbRes *r = res;
+    for (int i = 0; i < r->nwritten; i++) {
+        if (!r->written[i].own) continue;
+        WRange *w = malloc(sizeof *w);
+        if (!w) rt_fatal("vk: out of memory");
+        *w = (WRange){r->written[i].addr, r->written[i].size};
+        vk_mem_gpu_pending(w->addr, w->size);
+        vk_completion_add(fence, range_written, w);
+    }
+}
+
 CbRes *cb_res_new(VkExec *ex) {
     cur = calloc(1, sizeof *cur);
     if (!cur) rt_fatal("vk: out of memory");
     cur_fence = ex->fence;
     memset(&B, 0, sizeof B);
-    vk_completion_add(ex->fence, cb_done, cur);
+    if (vk_ns_journal_on()) {   // native stereo: written back at this value, freed after the right eye's run
+        vk_completion_add(ex->fence, cb_written, cur);
+        vk_completion_add_free(ex->fence, cb_free, cur);
+        vk_ns_note_res(cur);
+    } else vk_completion_add(ex->fence, cb_done, cur);
     return cur;
 }
 

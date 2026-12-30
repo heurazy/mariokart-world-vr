@@ -168,6 +168,40 @@ void usnap_take_cmp_extra(const UsnapTake *t) {
     }
 }
 
+// Native stereo (vk_backend.c): the frame's second replay (the right eye) records each submission again ~12 ms after
+// the first, with the game already writing the next frame's blocks (karts displaced, the sky turned with another
+// frame's camera in one eye). The first replay's snapshot is kept as a take for it: the bytes the left eye was drawn
+// with, before the camera was rewritten for it. vk_usnap_capture_next: the next snapshot is kept (replay thread);
+// vk_usnap_captured: it (NULL none), the caller's to hand to vk_usnap_take_use or vk_usnap_take_drop.
+static _Thread_local int cap_want;
+static _Thread_local UsnapTake *cap_made;
+void vk_usnap_capture_next(int on) { cap_want = on; }
+void *vk_usnap_captured(void) {
+    UsnapTake *t = cap_made;
+    cap_made = NULL;
+    return t;
+}
+int usnap_capture_wanted(void) { return cap_want; }
+void usnap_capture_made(const uint64_t *handles, int n, const void *reg, size_t stride, int nreg, const uint8_t *bytes,
+                        uint64_t total) {
+    cap_want = 0;
+    usnap_take_free(cap_made);
+    cap_made = NULL;
+    if (n <= 0 || nreg <= 0) return;
+    UsnapTake *t = calloc(1, sizeof *t);
+    if (!t || !(t->rng = malloc(sizeof *t->rng * (size_t)nreg)) || !(t->off = malloc(sizeof *t->off * (size_t)nreg)) ||
+        !(t->bytes = malloc(total ? total : 1)))
+        rt_fatal("vk_usnap: out of memory (kept snapshot)");
+    t->h0 = handles[0], t->n = n, t->nrng = nreg;
+    for (int i = 0; i < nreg; i++) {   // Reg: lo, hi, off first
+        const uint64_t *r = (const uint64_t *)((const uint8_t *)reg + stride * (size_t)i);
+        t->rng[i] = (Rng){r[0], r[1]}, t->off[i] = r[2];
+    }
+    memcpy(t->bytes, bytes, total);
+    cap_made = t;
+}
+void vk_usnap_take_drop(void *take) { usnap_take_free(take); }
+
 void vk_usnap_take_use(void *take) {
     usnap_take_free(pending);   // one the recording did not begin with
     pending = take;
@@ -196,6 +230,10 @@ const uint8_t *usnap_take_bytes(const UsnapTake *t, uint64_t lo, uint64_t hi) {
     }
     if (!t->nrng || t->rng[a].lo > lo || t->rng[a].hi < hi) return NULL;
     return t->bytes + t->off[a] + (lo - t->rng[a].lo);
+}
+
+const uint8_t *vk_usnap_take_bytes(const void *take, uint64_t lo, uint64_t hi) {
+    return take ? usnap_take_bytes(take, lo, hi) : NULL;
 }
 
 void usnap_take_free(UsnapTake *t) {

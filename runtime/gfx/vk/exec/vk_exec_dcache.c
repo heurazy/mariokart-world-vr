@@ -130,7 +130,7 @@ static void dc_flush(uint64_t fence) {   // DCH.lock held
         DcRetire *r = malloc(sizeof *r);
         if (!r) rt_fatal("vk: out of memory (draw cache)");
         *r = (DcRetire){DCH.pools, DCH.npools};
-        vk_completion_add(fence, dc_retire, r);
+        vk_completion_add_free(fence, dc_retire, r);
         DCH.pools = NULL, DCH.npools = DCH.cpools = 0;
     }
     DCH.flushes++;

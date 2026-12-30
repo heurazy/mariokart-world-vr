@@ -1,6 +1,19 @@
 <p align="center"><img src="docs/images/logo.svg" width="128" alt="mkw-recomp logo"></p>
 
-<h1 align="center">mkw-recomp</h1>
+<h1 align="center">mkw-recomp VR</h1>
+
+> **Personal VR fork** of [adriadam10/mkw-recomp](https://github.com/adriadam10/mkw-recomp), not affiliated with it or
+> with Nintendo. It adds OpenXR support: native stereo, first person with the driver's body and hands on the wheel, VR
+> controllers, comfort modes and a VR tab in the in-game menu. Tested on Windows with a Quest 3 through Virtual Desktop.
+>
+> - Build it as described in [CONTRIBUTING.md](CONTRIBUTING.md), put `openxr_loader.dll` (Khronos's OpenXR SDK) and
+>   [Start-VR.bat](runtime/vr/Start-VR.bat) beside `mkw.exe`, then start the `.bat` with the headset connected.
+> - Settings, controls and how it works: [runtime/vr/README.md](runtime/vr/README.md).
+> - You need your own copy of the game: nothing of the game is here.
+> - License: upstream's code is [MIT](LICENSE); the files in `runtime/vr` are [GPL-3.0-or-later](runtime/vr/LICENSE),
+>   and so is a build that contains them.
+>
+> The rest of this page is upstream's; its download links are upstream's releases, without VR.
 
 <p align="center">
   <b>Mario Kart World (Nintendo Switch 2) recompiled to run natively on Linux and Windows.</b>

@@ -663,7 +663,7 @@ static void xr_main(void *arg) {
             continue;
         }
         if (vr_cfg.controls) vr_input_sync(fs.predictedDisplayTime);
-        const XrCompositionLayerBaseHeader *layers[4];
+        const XrCompositionLayerBaseHeader *layers[8];
         XrFrameEndInfo ei = {.type = XR_TYPE_FRAME_END_INFO, .displayTime = fs.predictedDisplayTime,
                              .environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE, .layers = layers};
         // vr_present_layers holds its lock until vr_present_layers_done: the swapchains stay alive through xrEndFrame

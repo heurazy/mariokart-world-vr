@@ -23,6 +23,7 @@
 #include "platform/platform.h"
 #include "ui/menu/menu.h"
 #include "ui_text.h"
+void vr_haptic_game(int side, float amp);   // runtime/vr/vr_input.c
 
 typedef struct { int64_t sampling; uint64_t buttons; int32_t lx, ly, rx, ry; uint32_t attributes, pad; } NpadState;
 
@@ -381,7 +382,12 @@ static void play(int side, const VibrationValue *v) {
     plat_mutex_lock(&vib_lock);
     vib_last[side] = c;
     vib_at[side] = now;
-    if (side < 2) renhdrum_send(side, &c);
+    if (side < 2) {
+        renhdrum_send(side, &c);
+        // the VR controllers (runtime/vr/vr_input.c): its two bands' amplitudes together
+        float al = clamp01(c.amp_low), ah = clamp01(c.amp_high);
+        vr_haptic_game(side, vib_allowed ? sqrtf(al * al + ah * ah) : 0);
+    }
     rumble_update(side / 2, now);
     plat_mutex_unlock(&vib_lock);
 }

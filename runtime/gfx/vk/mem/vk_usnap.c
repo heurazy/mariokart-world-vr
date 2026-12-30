@@ -94,7 +94,8 @@ static Arena *arena_get(uint64_t need) {
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = a->size,
                              // storage too: a bank's word view (vk_pipe_layout.c flags 2) binds the same copy
                              .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | vk_bda_usage()};   // vertex: MKW_USNAP_VBUF
+                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | vk_bda_usage() |   // vertex: MKW_USNAP_VBUF
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT};   // native stereo's right eye (vk_ns.c)
     // Device-local through the BAR when the device has it (the GPU reads constants on every draw), else host memory.
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                   .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
@@ -623,6 +624,8 @@ static int snap_full(const uint64_t *handles, int n, uint64_t fence, UsnapTake *
         else memcpy(U.arena->map + U.reg[i].off, src, n);
     }
     usnap_take_free(take);
+    if (U.host_on && usnap_capture_wanted())   // native stereo: these bytes again for the frame's second replay
+        usnap_capture_made(handles, n, U.reg, sizeof *U.reg, U.nreg, U.host, total);
     vmaFlushAllocation(vk_ctx()->vma, U.arena->alloc, 0, total);   // a no-op on coherent memory
     U.subs++, U.regions += (uint64_t)U.nreg, U.bytes += total, U.copy_ns += kern_now_ns() - t0, U.walk_ns += t_walk;
     return 1;
@@ -632,8 +635,8 @@ static void hits_flush(void);
 void vk_usnap_end(uint64_t fence) {
     p2_join();
     hits_flush();
-    if (U.arena) vk_completion_add(fence, arena_done, U.arena), U.arena = NULL;
-    if (H.arena) vk_completion_add(fence, arena_done, H.arena), H.arena = NULL;
+    if (U.arena) vk_completion_add_free(fence, arena_done, U.arena), U.arena = NULL;
+    if (H.arena) vk_completion_add_free(fence, arena_done, H.arena), H.arena = NULL;
     H.nreg = 0;
     U.on = 0, U.gen++;
 }
@@ -768,6 +771,16 @@ void vk_usnap_shutdown(void) {
 // reads (write them, read them sparingly); *host: the cached host copy when this submission keeps one (else NULL);
 // *serial: the submission's snapshot number (U.gen), the same for every binding of one submission. 0 when the
 // binding reads guest memory instead.
+int vk_usnap_where(const uint8_t *map, VkBuffer *buf, uint64_t *off) {
+    const Arena *as[2] = {U.arena, H.arena};
+    for (int i = 0; i < 2; i++)
+        if (as[i] && map >= as[i]->map && map < as[i]->map + as[i]->size) {
+            *buf = as[i]->buf, *off = (uint64_t)(map - as[i]->map);
+            return 1;
+        }
+    return 0;
+}
+
 int vk_usnap_bytes(uint64_t addr, uint64_t n, uint64_t align, uint8_t **map, uint8_t **host, uint64_t *serial) {
     VkDescriptorBufferInfo bi;
     if (!vk_usnap_find(addr, n, align, &bi)) return 0;

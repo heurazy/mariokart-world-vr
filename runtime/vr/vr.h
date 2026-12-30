@@ -54,10 +54,27 @@ void vr_cam_patch(uint64_t addr, uint64_t size, uint32_t pass_w, uint32_t pass_h
 // The replay reached the frame's present (vk_backend.c present_image): what this frame was drawn with is sealed
 // under `frame` for the present thread.
 void vr_frame_seal(uint64_t frame);
+// Native stereo (MKW_VR_NATIVE_STEREO, vk_backend.c): each race frame is replayed twice, the left eye and then the
+// right. vr_native_stereo: on (VR running in stereo). vr_cam_pass: the replay thread, the
+// eye the recordings that follow draw (0 the frame's first replay, 1 its second). vr_frame_seal_eye2: the second
+// replay's record, under frame | VR_FRAME_EYE2 for the present thread.
+#define VR_FRAME_EYE2 (1ull << 62)
+int vr_native_stereo(void);
+void vr_cam_pass(int eye);
+void vr_frame_seal_eye2(uint64_t frame);
+int vr_frame_was_stereo(uint64_t frame);   // the frame sealed was drawn for an eye (not the virtual screen)
 // The race camera's vertical FOV for the game (patches.c host_camera_fov): the angle the game asked for, widened
 // when VR culling wants it. Radians.
 float vr_game_fov(float asked);
 void vr_cam_cpu_view(float *view3x4, float *source3x4, float aspect);   // the race camera's view turned by the eye's pose (patches.c)
+void vr_fp_scan(const uint64_t *x, const float *view3x4);   // MKW_VR_KARTSCAN diagnostic (vr_fp.c)
+// First person (vr_fp.c): the kart's pose read at the race camera (x21: the camera set); a race on; first person on
+// in it; the right stick's click; the seat's view for vr_cam_cpu_view
+void vr_fp_kart(uint64_t x21);
+int vr_fp_in_race(void);
+int vr_fp_active(void);
+void vr_fp_toggle(void);
+int vr_fp_view(double V[16]);
 // A draw outside the scene's passes binds a uniform block for its vertex stage: the 2D layouts' camera in it is placed
 // on the HUD's plane for the frame's eye (race frames only). Same arguments as vr_cam_patch's.
 void vr_ui_patch(uint64_t size, uint8_t *map, uint8_t *host, uint64_t snapshot_gen);
@@ -76,9 +93,16 @@ void vr_present_record(VkCommandBuffer cb, VkImage src, VkImageLayout layout, Vk
 int vr_present_signal(VkSemaphoreSubmitInfo *out);
 // The command buffer above was submitted (under the queue lock or not): the swapchain image is released.
 void vr_present_submitted(int ok);
+// Native stereo: the right eye's picture (src in GENERAL, its crop or the whole w x h) into its swapchain alone, in a
+// submission of its own on the game's queue (present thread, after vr_present_begin(frame | VR_FRAME_EYE2)).
+int vr_input_pad(uint64_t *buttons, int32_t sl[2]);   // the in-game menu's pad: the controllers' buttons, left stick
+void vr_present_shot(void);   // the next stereo frame's eyes saved in vrshots/live*.png
+void vr_present_record_menu(VkCommandBuffer cb, VkImage swap, int x, int y, int w, int h, VkFormat fmt, int pw, int ph);
+void vr_present_eye_only(VkImage src, VkFormat fmt, int w, int h, const int crop[4]);
 
 // ---- input (input/input.c poll_merged, any thread)
 void vr_input_merge(uint64_t *buttons, int32_t sl[2], int32_t sr[2]);
+void vr_haptic_game(int side, float amp);   // the game's vibration of player 1's side (0 left, 1 right) to the controllers
 
 // ---- status for the menu and logs
 const char *vr_status(void);

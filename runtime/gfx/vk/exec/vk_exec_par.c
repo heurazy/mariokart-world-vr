@@ -48,6 +48,7 @@
 #include "vk_temporal.h"
 #include "vk_seg.h"
 #include "platform/platform.h"
+#include "vr.h"
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 
@@ -523,7 +524,7 @@ static VkCommandBuffer chunk_cb(int t, uint64_t fence) {
     vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
     CbSlot *s = NULL;
     for (int i = 0; i < tc->nslot && !s; i++)
-        if (tc->slot[i].fence <= gpu) s = &tc->slot[i];
+        if (tc->slot[i].fence <= gpu && !vk_ns_held(tc->slot[i].fence, gpu)) s = &tc->slot[i];
     if (!s) {
         if (tc->nslot == tc->cslot) {
             tc->cslot = tc->cslot ? tc->cslot * 2 : 16;
@@ -535,8 +536,7 @@ static VkCommandBuffer chunk_cb(int t, uint64_t fence) {
         if (vkAllocateCommandBuffers(c->device, &ai, &s->cb) != VK_SUCCESS) rt_fatal("vk: replay chunk command buffer");
     }
     s->fence = fence;
-    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                                   .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = vk_cb_usage()};
     vkBeginCommandBuffer(s->cb, &bi);
     if (vk_guard_on()) vk_guard_cb_begin(s->cb);
     return s->cb;
@@ -725,8 +725,11 @@ static void setup(void) {
     P.mode = rt_knob("REPLAY_PAR", plat_cpu_cores(&all, &first) >= 6 ? "1" : "0");
     const char *e = cfg_get("MKW_REPLAY_WALK");
     P.walk_diag = e && atoi(e) > 0;
+    // VR (MKW_VR): 128. Its draws cost ~6.4 us each against ~4.2 flat (the eyes' camera copies), and with 384 two
+    // chunks of the race's main pass took 4-5 ms each while the others were done: chunks 6.1 -> 4.4 ms a frame, the
+    // replay 9.9 -> 8.8 ms, the game's wait for it a frame 4.6 -> ~3 ms (Ryzen 5 7500F, RTX 5070, 05/12/2026).
     e = cfg_get("MKW_REPLAY_PAR_DRAWS");
-    P.chunk_draws = e && atoi(e) > 0 ? atoi(e) : 384;
+    P.chunk_draws = e && atoi(e) > 0 ? atoi(e) : vr_wanted() ? 128 : 384;
     // MKW_REPLAY_PAR_WARM (120): submissions replayed serially first, so the lazily set up switches and caches settle.
     // mkw --replay sets 0: a capture holds 12-16 submissions, and with 120 none was ever recorded in chunks.
     e = cfg_get("MKW_REPLAY_PAR_WARM");
@@ -818,7 +821,7 @@ static void send_ready(int wait) {
             // the first recording was ended by its thread (chunk_record); the second is on this thread's pool
             if (vk_usnap_regions() && wrong_hits(c)) chunk_record(k, 0, 1), P.n_again++;
             vk_exec_frame_add(&c->counters);
-            for (int i = 0; i < c->done.n; i++) vk_completion_add(c->done.e[i].fence, c->done.e[i].fn, c->done.e[i].arg);
+            for (int i = 0; i < c->done.n; i++) vk_completion_forward(&c->done.e[i]);
             if (c->drops && k < P.nch - 1) P.drops_early += c->drops;
             P.sent = k + 1;
         }

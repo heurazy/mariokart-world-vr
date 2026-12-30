@@ -36,11 +36,12 @@
 //                 which the nodes go unwatched). A probe logs every call while it is true, without deduplicating: uw18
 //                 and uw19 (11/11/2026) grouped the 2D draws by a partial key and lost the panes they were after, and
 //                 uw20 counted its own window from the wrong movie
-//   MKW_UI_FOCUS=1 with MKW_SEQ_WATCH: "ui: focus <pane path> frame N" when a menu button takes the cursor: the game
+//   MKW_UI_FOCUS=1 with MKW_SEQ_WATCH: "ui: focus <pane path> [at x y size w h] frame N" when a menu button takes the cursor (1.8.0: main+0x7fd810, its place at +0x1cc); the game
 //                 calls main+0xce8564 (slot 18 of the UIControl button vtables) on the button that takes it and
 //                 main+0x21e12f8 on the one that leaves (tt1: one pair per DOWN of the script). The button object
 //                 holds its pane's name ("L_Chara_00" at +0x21c, "L_CharaSheet_00/L_Chara_00" further on): the line
 //                 gives the path with a '/' if there is one, else the first name
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,7 +128,9 @@ void seqwatch_init(void) {
     const char *on = cfg_get("MKW_SEQ_WATCH"), *quick = cfg_value("MKW_QUICK_RACE");
     int quick_on = strcmp(quick, "off") != 0;
     // VR: the main menu's phases (seqwatch_main_menu) level its camera (vr_cam.c MKW_VR_MENU_COMFORT)
-    int vr_on = vr_wanted() && rt_knob("VR_MENU_COMFORT", "1");
+    // and the menu button with the cursor steers it from the controllers' pointer (vr_input.c MKW_VR_MENU_NAV)
+    int vr_nav = vr_wanted() && rt_knob("VR_MENU_NAV", "1");
+    int vr_on = vr_wanted() && (rt_knob("VR_MENU_COMFORT", "1") || vr_nav);
     if ((!on || !*on || *on == '0') && !quick_on && !vr_on) return;
     // Each version's own table: another's offsets would watch unrelated code (1.8.0 had none, so MKW_SEQ_EXIT
     // never ended its runs; 13/11/2026)
@@ -212,8 +215,9 @@ void seqwatch_init(void) {
         else probes[nprobes].node = k, probes[nprobes].n = at, probes[nprobes++].frames = frames;
         p += n + (p[n] == ',');
     }
+    // the button with the cursor: logged (MKW_UI_FOCUS), and in VR for the controllers' pointer (vr_input.c)
     const char *focus = cfg_get("MKW_UI_FOCUS");
-    if (focus && *focus && *focus != '0') {   // version.c: 1.0.0 main+0xce8564; not found yet for 1.8.0
+    if ((focus && *focus && *focus != '0') || vr_nav) {
         if (rt_version()->ui_focus_fn) watch(MAIN_BASE + rt_version()->ui_focus_fn, SLOT_FOCUS);
         else rt_log("seq: MKW_UI_FOCUS: no button focus function for game version %s", rt_version()->display);
     }
@@ -284,16 +288,60 @@ static void ui_name(const char *o, char *out, size_t cap) {
     }
 }
 
+// The button that took the cursor last (VR's pointer, vr_input.c): its place as it was then. Read later it moves: the
+// selected button slides aside a little (25 units) and back, and the pointer's walk knows buttons by their places.
+static PlatMutex focus_lock = PLAT_MUTEX_INIT;
+static uint64_t focus_serial;
+static float focus_r[4];
+static int focus_ok;
+
+static int ui_rect_of(uint64_t o, float r[4]);
+int seqwatch_ui_focus(float r[4], uint64_t *serial) {
+    plat_mutex_lock(&focus_lock);
+    int ok = focus_ok && seq_on;
+    memcpy(r, focus_r, sizeof focus_r);
+    *serial = focus_serial;
+    plat_mutex_unlock(&focus_lock);
+    return ok;
+}
+
+static int ui_rect_of(uint64_t o, float r[4]) {
+    uint32_t off = rt_version()->ui_focus_rect;
+    if (!o || !off || !mem_guest_readable(o + off, 32)) return 0;
+    float f[8];
+    memcpy(f, (const void *)(uintptr_t)(o + off), sizeof f);
+    // x y (twice: where it is and where it goes, equal once it settled), w w, h h; in the layout's units: 1920 x 1080
+    // centred, y up (the main menu's 1J/2J buttons, checked against screenshots, 05/12/2026)
+    for (int k = 0; k < 8; k++)
+        if (!(fabsf(f[k]) < 4000)) return 0;
+    if (fabsf(f[0]) > 1200 || fabsf(f[1]) > 800 || f[4] < 2 || f[4] > 2000 || f[6] < 2 || f[6] > 1200) return 0;
+    r[0] = f[2], r[1] = f[3], r[2] = f[4], r[3] = f[6];
+    return 1;
+}
+
 void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
     if (impcensus_on) impcensus_hit(addr, lr);
     if (!seq_on) return;
     int slot = lookup(addr);
     if (!slot || x0 < 0x1000) return;
     if (slot == SLOT_FOCUS) {
+        float fr[4];
+        int ok = ui_rect_of(x0, fr);
+        plat_mutex_lock(&focus_lock);
+        focus_ok = ok, focus_serial++;
+        if (ok) memcpy(focus_r, fr, sizeof fr);
+        plat_mutex_unlock(&focus_lock);
+        static int log_focus = -1;
+        if (log_focus < 0) log_focus = cfg_get("MKW_UI_FOCUS") && *cfg_get("MKW_UI_FOCUS") != '0';
+        if (!log_focus) return;
         char name[96];
         ui_name((const char *)(uintptr_t)x0, name, sizeof name);
-        rt_log("ui: focus %s frame %llu", name[0] ? name : "?",
-               (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));
+        if (ok)
+            rt_log("ui: focus %s at %.1f %.1f size %.1f %.1f frame %llu", name[0] ? name : "?", fr[0], fr[1], fr[2], fr[3],
+                   (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));
+        else
+            rt_log("ui: focus %s frame %llu", name[0] ? name : "?",
+                   (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));
         return;
     }
     if (slot == SLOT_FN) {
